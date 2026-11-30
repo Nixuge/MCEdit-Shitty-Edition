@@ -185,7 +185,7 @@ impl NativeMenuBar {
         );
         let file_settings = MenuItem::with_id(
             "file.settings",
-            "Settings & Keybindings...",
+            "Settings && Keybindings...",
             true,
             None,
         );
