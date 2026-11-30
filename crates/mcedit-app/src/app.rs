@@ -85,6 +85,7 @@ pub struct McEditApp {
     overlays: OverlayMeshBuilder,
     held_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
+    pending_mod_rebind: Option<KeyCode>,
     right_mouse_down: bool,
     left_mouse_down: bool,
     cursor_pos: Vec2,
@@ -134,6 +135,7 @@ impl McEditApp {
             overlays: OverlayMeshBuilder::default(),
             held_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
+            pending_mod_rebind: None,
             right_mouse_down: false,
             left_mouse_down: false,
             cursor_pos: Vec2::ZERO,
@@ -507,71 +509,143 @@ impl McEditApp {
         let Some(gpu) = &mut self.gpu else {
             return false;
         };
-        let cmd = self.modifiers.control_key() || self.modifiers.super_key();
-        if cmd {
-            match code {
-                KeyCode::KeyZ => {
-                    if self.modifiers.shift_key() {
-                        self.editor.redo(&mut gpu.renderer);
-                    } else {
-                        self.editor.undo(&mut gpu.renderer);
-                    }
-                    return true;
-                }
-                KeyCode::KeyY => {
-                    self.editor.redo(&mut gpu.renderer);
-                    return true;
-                }
-                KeyCode::KeyS => {
-                    self.editor.save_world_async();
-                    return true;
-                }
-                KeyCode::KeyC => {
-                    self.editor.copy_selection();
-                    return true;
-                }
-                KeyCode::KeyX => {
-                    self.editor.cut_selection(&mut gpu.renderer);
-                    return true;
-                }
-                KeyCode::KeyV => {
-                    self.editor.paste_from_clipboard();
-                    return true;
-                }
-                KeyCode::KeyD => {
-                    self.editor.selection.clear();
-                    return true;
-                }
-                _ => {}
-            }
+        let mods = self.modifiers;
+
+        // Configurable editing & global shortcuts
+        let cmd = mods.control_key() || mods.super_key();
+        if cmd && mods.shift_key() && code == KeyCode::KeyZ {
+            self.editor.redo(&mut gpu.renderer);
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Undo, code, mods) {
+            self.editor.undo(&mut gpu.renderer);
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Redo, code, mods) {
+            self.editor.redo(&mut gpu.renderer);
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Save, code, mods) {
+            self.editor.save_world_async();
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Copy, code, mods) {
+            self.editor.copy_selection();
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Cut, code, mods) {
+            self.editor.cut_selection(&mut gpu.renderer);
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Paste, code, mods) {
+            self.editor.paste_from_clipboard();
+            return true;
+        }
+        if action_matches(&self.editor.config, KeyAction::Deselect, code, mods) {
+            self.editor.selection.clear();
+            return true;
         }
 
         if self.editor.world.is_some()
             && !self.editor.jobs.is_busy()
             && self.editor.folder_world_nav.is_some()
         {
-            let prev_bind = self
-                .editor
-                .config
-                .keybinds
-                .get(&KeyAction::PrevWorldInFolder)
-                .map(|s| s.as_str())
-                .unwrap_or(",");
-            if matches_keybind(prev_bind, code, self.modifiers) {
+            if action_matches(
+                &self.editor.config,
+                KeyAction::PrevWorldInFolder,
+                code,
+                mods,
+            ) {
                 self.editor.step_folder_world(-1, &mut gpu.renderer);
                 return true;
             }
-            let next_bind = self
-                .editor
-                .config
-                .keybinds
-                .get(&KeyAction::NextWorldInFolder)
-                .map(|s| s.as_str())
-                .unwrap_or(".");
-            if matches_keybind(next_bind, code, self.modifiers) {
+            if action_matches(
+                &self.editor.config,
+                KeyAction::NextWorldInFolder,
+                code,
+                mods,
+            ) {
                 self.editor.step_folder_world(1, &mut gpu.renderer);
                 return true;
             }
+        }
+
+        if action_matches(&self.editor.config, KeyAction::ToggleViewMode, code, mods) {
+            self.editor.camera.mode = match self.editor.camera.mode {
+                ViewMode::Perspective3D => ViewMode::Chunk2D,
+                ViewMode::Chunk2D => ViewMode::Perspective3D,
+            };
+            return true;
+        }
+
+        if action_matches(&self.editor.config, KeyAction::ToggleBarriers, code, mods) {
+            self.editor.config.show_barriers = !self.editor.config.show_barriers;
+            mcedit_core::set_hide_barriers(!self.editor.config.show_barriers);
+            self.editor.config.save();
+            self.editor.invalidate_all_meshes(&mut gpu.renderer);
+            let state = if self.editor.config.show_barriers {
+                "Shown"
+            } else {
+                "Hidden"
+            };
+            self.editor.set_toast(format!("Barrier blocks: {state}"));
+            return true;
+        }
+
+        if self.editor.active_tool == ToolId::Select
+            && (action_matches(&self.editor.config, KeyAction::Delete, code, mods)
+                || (action_binding(&self.editor.config, KeyAction::Delete) == "Delete"
+                    && code == KeyCode::Backspace
+                    && mods.is_empty()))
+        {
+            self.editor.delete_selected_blocks(&mut gpu.renderer);
+            return true;
+        }
+
+        if action_matches(&self.editor.config, KeyAction::RotateCW, code, mods) {
+            match self.editor.active_tool {
+                ToolId::Clone => {
+                    clone::apply_transform(&mut self.editor, TransformOp::RotateCW);
+                    return true;
+                }
+                ToolId::Fill => {
+                    fill::apply_transform(&mut self.editor, TransformOp::RotateCW);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if action_matches(&self.editor.config, KeyAction::Roll, code, mods) {
+            match self.editor.active_tool {
+                ToolId::Clone => {
+                    clone::apply_transform(&mut self.editor, TransformOp::Roll);
+                    return true;
+                }
+                ToolId::Fill => {
+                    fill::apply_transform(&mut self.editor, TransformOp::Roll);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if action_matches(&self.editor.config, KeyAction::FlipX, code, mods) {
+            match self.editor.active_tool {
+                ToolId::Clone => {
+                    clone::apply_transform(&mut self.editor, TransformOp::FlipX);
+                    return true;
+                }
+                ToolId::Fill => {
+                    fill::apply_transform(&mut self.editor, TransformOp::FlipY);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if action_matches(&self.editor.config, KeyAction::MirrorZ, code, mods)
+            && self.editor.active_tool == ToolId::Clone
+        {
+            clone::apply_transform(&mut self.editor, TransformOp::FlipZ);
+            return true;
         }
 
         match code {
@@ -591,13 +665,6 @@ impl McEditApp {
                         win.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     }
                 }
-                true
-            }
-            KeyCode::Tab => {
-                self.editor.camera.mode = match self.editor.camera.mode {
-                    ViewMode::Perspective3D => ViewMode::Chunk2D,
-                    ViewMode::Chunk2D => ViewMode::Perspective3D,
-                };
                 true
             }
             KeyCode::BracketLeft => {
@@ -656,44 +723,6 @@ impl McEditApp {
                 self.editor.switch_tool(ToolId::Compare);
                 true
             }
-            KeyCode::Delete | KeyCode::Backspace => {
-                if self.editor.active_tool == ToolId::Select {
-                    self.editor.delete_selected_blocks(&mut gpu.renderer);
-                    return true;
-                }
-                false
-            }
-            KeyCode::KeyE => {
-                match self.editor.active_tool {
-                    ToolId::Clone => clone::apply_transform(&mut self.editor, TransformOp::RotateCW),
-                    ToolId::Fill => fill::apply_transform(&mut self.editor, TransformOp::RotateCW),
-                    _ => return false,
-                }
-                true
-            }
-            KeyCode::KeyR => {
-                match self.editor.active_tool {
-                    ToolId::Clone => clone::apply_transform(&mut self.editor, TransformOp::Roll),
-                    ToolId::Fill => fill::apply_transform(&mut self.editor, TransformOp::Roll),
-                    _ => return false,
-                }
-                true
-            }
-            KeyCode::KeyF => {
-                match self.editor.active_tool {
-                    ToolId::Clone => clone::apply_transform(&mut self.editor, TransformOp::FlipX),
-                    ToolId::Fill => fill::apply_transform(&mut self.editor, TransformOp::FlipY),
-                    _ => return false,
-                }
-                true
-            }
-            KeyCode::KeyG => {
-                if self.editor.active_tool == ToolId::Clone {
-                    clone::apply_transform(&mut self.editor, TransformOp::FlipZ);
-                    return true;
-                }
-                false
-            }
             KeyCode::Enter => {
                 if self.editor.active_tool == ToolId::Clone {
                     clone::commit_clone(&mut self.editor, &mut gpu.renderer);
@@ -714,6 +743,7 @@ impl McEditApp {
                     }
                 } else if self.editor.settings_open {
                     self.editor.settings_open = false;
+                    self.editor.rebinding_action = None;
                 } else if self.editor.selection.box_.is_some()
                     || self.editor.selection.corner_a.is_some()
                     || self.editor.selection.click_selecting
@@ -734,29 +764,7 @@ impl McEditApp {
                 }
                 true
             }
-            _ => {
-                let barrier_bind = self
-                    .editor
-                    .config
-                    .keybinds
-                    .get(&KeyAction::ToggleBarriers)
-                    .map(|s| s.as_str())
-                    .unwrap_or("B");
-                if matches_keybind(barrier_bind, code, self.modifiers) {
-                    self.editor.config.show_barriers = !self.editor.config.show_barriers;
-                    mcedit_core::set_hide_barriers(!self.editor.config.show_barriers);
-                    self.editor.config.save();
-                    self.editor.invalidate_all_meshes(&mut gpu.renderer);
-                    let state = if self.editor.config.show_barriers {
-                        "Shown"
-                    } else {
-                        "Hidden"
-                    };
-                    self.editor.set_toast(format!("Barrier blocks: {state}"));
-                    return true;
-                }
-                false
-            }
+            _ => false,
         }
     }
 
@@ -874,20 +882,26 @@ impl McEditApp {
 
         // Update camera movement when egui doesn't own keyboard focus
         let egui_wants_kb = gpu.egui_state.egui_ctx().egui_wants_keyboard_input();
-        if self.editor.world.is_some() && !egui_wants_kb && !self.editor.jobs.is_busy() {
+        if self.editor.world.is_some()
+            && !egui_wants_kb
+            && !self.editor.jobs.is_busy()
+            && self.editor.rebinding_action.is_none()
+        {
+            let cfg = &self.editor.config;
             let cam_in = CameraInputs {
-                forward: self.held_keys.contains(&KeyCode::KeyW)
+                forward: is_action_held(cfg, &self.held_keys, KeyAction::MoveForward)
                     || self.held_keys.contains(&KeyCode::ArrowUp),
-                backward: self.held_keys.contains(&KeyCode::KeyS)
+                backward: is_action_held(cfg, &self.held_keys, KeyAction::MoveBackward)
                     || self.held_keys.contains(&KeyCode::ArrowDown),
-                left: self.held_keys.contains(&KeyCode::KeyA)
+                left: is_action_held(cfg, &self.held_keys, KeyAction::MoveLeft)
                     || self.held_keys.contains(&KeyCode::ArrowLeft),
-                right: self.held_keys.contains(&KeyCode::KeyD)
+                right: is_action_held(cfg, &self.held_keys, KeyAction::MoveRight)
                     || self.held_keys.contains(&KeyCode::ArrowRight),
-                up: self.held_keys.contains(&KeyCode::Space),
-                down: self.held_keys.contains(&KeyCode::ShiftLeft)
-                    || self.held_keys.contains(&KeyCode::ShiftRight),
-                sprint: self.held_keys.contains(&KeyCode::ControlLeft),
+                up: is_action_held(cfg, &self.held_keys, KeyAction::MoveUp),
+                down: is_action_held(cfg, &self.held_keys, KeyAction::MoveDown)
+                    || (action_binding(cfg, KeyAction::MoveDown) == "LShift"
+                        && self.held_keys.contains(&KeyCode::ShiftRight)),
+                sprint: is_action_held(cfg, &self.held_keys, KeyAction::Sprint),
                 brake: false,
             };
             self.editor.camera.update(dt, &cam_in);
@@ -1002,6 +1016,7 @@ impl McEditApp {
         let mut left_panel_rect: Option<egui::Rect> = None;
         let mut full_output = gpu.egui_state.egui_ctx().run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
+            settings_dialog::apply_accent_visuals(&ctx, self.editor.config.accent_color);
             world_labels::draw(&ctx, &self.editor, vp_size, atlas_tex_id);
             top_bar::draw(ui, &mut self.editor, &mut gpu.renderer);
             toolbar::draw(ui, &mut self.editor);
@@ -1360,6 +1375,63 @@ impl ApplicationHandler<UserEvent> for McEditApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let WindowEvent::ModifiersChanged(mods) = &event {
+            self.modifiers = mods.state();
+        }
+
+        // Intercept physical keys while capturing a keybind in Settings -> Keybindings
+        if let Some(target_act) = self.editor.rebinding_action
+            && let WindowEvent::KeyboardInput { event: key_ev, .. } = &event
+        {
+            if let PhysicalKey::Code(code) = key_ev.physical_key {
+                match key_ev.state {
+                    ElementState::Pressed => {
+                        if code == KeyCode::Escape {
+                            self.editor.rebinding_action = None;
+                            self.pending_mod_rebind = None;
+                        } else if is_modifier_key(code) {
+                            if target_act.is_single_key() {
+                                if let Some(name) = keycode_to_name(code) {
+                                    self.editor
+                                        .config
+                                        .keybinds
+                                        .insert(target_act, name.to_string());
+                                    self.editor.config.save();
+                                    self.editor.rebinding_action = None;
+                                    self.pending_mod_rebind = None;
+                                }
+                            } else {
+                                self.pending_mod_rebind = Some(code);
+                            }
+                        } else if let Some(formatted) =
+                            format_captured_keybind(target_act, code, self.modifiers)
+                        {
+                            self.editor.config.keybinds.insert(target_act, formatted);
+                            self.editor.config.save();
+                            self.editor.rebinding_action = None;
+                            self.pending_mod_rebind = None;
+                        }
+                    }
+                    ElementState::Released => {
+                        if self.pending_mod_rebind == Some(code) {
+                            if let Some(name) = keycode_to_name(code) {
+                                self.editor
+                                    .config
+                                    .keybinds
+                                    .insert(target_act, name.to_string());
+                                self.editor.config.save();
+                            }
+                            self.editor.rebinding_action = None;
+                            self.pending_mod_rebind = None;
+                        }
+                    }
+                }
+            }
+            return;
+        } else if self.editor.rebinding_action.is_none() {
+            self.pending_mod_rebind = None;
+        }
+
         if let Some(gpu) = &mut self.gpu
             && let Some(win) = &self.window
         {
@@ -1835,6 +1907,154 @@ fn matches_keybind(binding: &str, code: KeyCode, mods: ModifiersState) -> bool {
     code == expected
 }
 
+fn action_binding(config: &AppConfig, action: KeyAction) -> &str {
+    config
+        .keybinds
+        .get(&action)
+        .map(|s| s.as_str())
+        .unwrap_or_else(|| action.default_binding())
+}
+
+fn action_matches(
+    config: &AppConfig,
+    action: KeyAction,
+    code: KeyCode,
+    mods: ModifiersState,
+) -> bool {
+    let bind = action_binding(config, action);
+    !bind.trim().is_empty() && matches_keybind(bind, code, mods)
+}
+
+fn is_action_held(config: &AppConfig, held: &HashSet<KeyCode>, action: KeyAction) -> bool {
+    let bind = action_binding(config, action);
+    let Some(code) = parse_keycode(bind.trim()) else {
+        return false;
+    };
+    held.contains(&code)
+}
+
+fn is_modifier_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight
+    )
+}
+
+fn format_captured_keybind(
+    action: KeyAction,
+    code: KeyCode,
+    mods: ModifiersState,
+) -> Option<String> {
+    let key_name = keycode_to_name(code)?;
+    if action.is_single_key() {
+        return Some(key_name.to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.control_key() || mods.super_key() {
+        parts.push("Ctrl");
+    }
+    if mods.shift_key() {
+        parts.push("Shift");
+    }
+    if mods.alt_key() {
+        parts.push("Alt");
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
+fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
+    match code {
+        KeyCode::KeyA => Some("A"),
+        KeyCode::KeyB => Some("B"),
+        KeyCode::KeyC => Some("C"),
+        KeyCode::KeyD => Some("D"),
+        KeyCode::KeyE => Some("E"),
+        KeyCode::KeyF => Some("F"),
+        KeyCode::KeyG => Some("G"),
+        KeyCode::KeyH => Some("H"),
+        KeyCode::KeyI => Some("I"),
+        KeyCode::KeyJ => Some("J"),
+        KeyCode::KeyK => Some("K"),
+        KeyCode::KeyL => Some("L"),
+        KeyCode::KeyM => Some("M"),
+        KeyCode::KeyN => Some("N"),
+        KeyCode::KeyO => Some("O"),
+        KeyCode::KeyP => Some("P"),
+        KeyCode::KeyQ => Some("Q"),
+        KeyCode::KeyR => Some("R"),
+        KeyCode::KeyS => Some("S"),
+        KeyCode::KeyT => Some("T"),
+        KeyCode::KeyU => Some("U"),
+        KeyCode::KeyV => Some("V"),
+        KeyCode::KeyW => Some("W"),
+        KeyCode::KeyX => Some("X"),
+        KeyCode::KeyY => Some("Y"),
+        KeyCode::KeyZ => Some("Z"),
+        KeyCode::Digit0 => Some("0"),
+        KeyCode::Digit1 => Some("1"),
+        KeyCode::Digit2 => Some("2"),
+        KeyCode::Digit3 => Some("3"),
+        KeyCode::Digit4 => Some("4"),
+        KeyCode::Digit5 => Some("5"),
+        KeyCode::Digit6 => Some("6"),
+        KeyCode::Digit7 => Some("7"),
+        KeyCode::Digit8 => Some("8"),
+        KeyCode::Digit9 => Some("9"),
+        KeyCode::F1 => Some("F1"),
+        KeyCode::F2 => Some("F2"),
+        KeyCode::F3 => Some("F3"),
+        KeyCode::F4 => Some("F4"),
+        KeyCode::F5 => Some("F5"),
+        KeyCode::F6 => Some("F6"),
+        KeyCode::F7 => Some("F7"),
+        KeyCode::F8 => Some("F8"),
+        KeyCode::F9 => Some("F9"),
+        KeyCode::F10 => Some("F10"),
+        KeyCode::F11 => Some("F11"),
+        KeyCode::F12 => Some("F12"),
+        KeyCode::Space => Some("Space"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Enter => Some("Enter"),
+        KeyCode::Delete => Some("Delete"),
+        KeyCode::Backspace => Some("Backspace"),
+        KeyCode::Insert => Some("Insert"),
+        KeyCode::Home => Some("Home"),
+        KeyCode::End => Some("End"),
+        KeyCode::PageUp => Some("PageUp"),
+        KeyCode::PageDown => Some("PageDown"),
+        KeyCode::ArrowLeft => Some("Left"),
+        KeyCode::ArrowRight => Some("Right"),
+        KeyCode::ArrowUp => Some("Up"),
+        KeyCode::ArrowDown => Some("Down"),
+        KeyCode::Comma => Some(","),
+        KeyCode::Period => Some("."),
+        KeyCode::Slash => Some("/"),
+        KeyCode::Backslash => Some("\\"),
+        KeyCode::Semicolon => Some(";"),
+        KeyCode::Quote => Some("'"),
+        KeyCode::Backquote => Some("`"),
+        KeyCode::BracketLeft => Some("["),
+        KeyCode::BracketRight => Some("]"),
+        KeyCode::Minus => Some("-"),
+        KeyCode::Equal => Some("="),
+        KeyCode::ShiftLeft => Some("LShift"),
+        KeyCode::ShiftRight => Some("RShift"),
+        KeyCode::ControlLeft => Some("LControl"),
+        KeyCode::ControlRight => Some("RControl"),
+        KeyCode::AltLeft => Some("LAlt"),
+        KeyCode::AltRight => Some("RAlt"),
+        _ => None,
+    }
+}
+
 fn parse_keycode(s: &str) -> Option<KeyCode> {
     match s.to_ascii_uppercase().as_str() {
         "A" => Some(KeyCode::KeyA),
@@ -1875,11 +2095,21 @@ fn parse_keycode(s: &str) -> Option<KeyCode> {
         "F10" => Some(KeyCode::F10),
         "F11" => Some(KeyCode::F11),
         "F12" => Some(KeyCode::F12),
+        "SPACE" => Some(KeyCode::Space),
+        "TAB" => Some(KeyCode::Tab),
+        "ENTER" | "RETURN" => Some(KeyCode::Enter),
+        "DELETE" | "DEL" => Some(KeyCode::Delete),
+        "BACKSPACE" => Some(KeyCode::Backspace),
+        "INSERT" => Some(KeyCode::Insert),
+        "HOME" => Some(KeyCode::Home),
+        "END" => Some(KeyCode::End),
         "," | "COMMA" => Some(KeyCode::Comma),
         "." | "PERIOD" => Some(KeyCode::Period),
         "/" | "SLASH" => Some(KeyCode::Slash),
+        "\\" | "BACKSLASH" => Some(KeyCode::Backslash),
         ";" | "SEMICOLON" => Some(KeyCode::Semicolon),
         "'" | "QUOTE" => Some(KeyCode::Quote),
+        "`" | "BACKQUOTE" => Some(KeyCode::Backquote),
         "[" | "BRACKETLEFT" => Some(KeyCode::BracketLeft),
         "]" | "BRACKETRIGHT" => Some(KeyCode::BracketRight),
         "-" | "MINUS" => Some(KeyCode::Minus),
@@ -1890,6 +2120,12 @@ fn parse_keycode(s: &str) -> Option<KeyCode> {
         "RIGHT" | "ARROWRIGHT" => Some(KeyCode::ArrowRight),
         "UP" | "ARROWUP" => Some(KeyCode::ArrowUp),
         "DOWN" | "ARROWDOWN" => Some(KeyCode::ArrowDown),
+        "LSHIFT" | "SHIFTLEFT" => Some(KeyCode::ShiftLeft),
+        "RSHIFT" | "SHIFTRIGHT" => Some(KeyCode::ShiftRight),
+        "LCONTROL" | "LCTRL" | "CONTROLLEFT" => Some(KeyCode::ControlLeft),
+        "RCONTROL" | "RCTRL" | "CONTROLRIGHT" => Some(KeyCode::ControlRight),
+        "LALT" | "ALTLEFT" => Some(KeyCode::AltLeft),
+        "RALT" | "ALTRIGHT" => Some(KeyCode::AltRight),
         "0" => Some(KeyCode::Digit0),
         "1" => Some(KeyCode::Digit1),
         "2" => Some(KeyCode::Digit2),
@@ -1913,3 +2149,47 @@ fn load_window_icon() -> Option<winit::window::Icon> {
 
 #[allow(dead_code)]
 fn _anchor(_: IVec3) {}
+
+#[cfg(test)]
+mod keybind_tests {
+    use super::*;
+
+    #[test]
+    fn keybind_capture_and_matching_roundtrip() {
+        // Movement single key ignores modifiers
+        let mv = format_captured_keybind(
+            KeyAction::MoveForward,
+            KeyCode::KeyI,
+            ModifiersState::SHIFT,
+        )
+        .unwrap();
+        assert_eq!(mv, "I");
+        assert_eq!(parse_keycode(&mv), Some(KeyCode::KeyI));
+
+        // Shortcut combo preserves Ctrl + Shift + key and matches back cleanly
+        let combo = format_captured_keybind(
+            KeyAction::Save,
+            KeyCode::KeyS,
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        )
+        .unwrap();
+        assert_eq!(combo, "Ctrl+Shift+S");
+        assert!(matches_keybind(
+            &combo,
+            KeyCode::KeyS,
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        ));
+        assert!(!matches_keybind(&combo, KeyCode::KeyS, ModifiersState::CONTROL));
+
+        // Every default KeyAction binding parses cleanly
+        for act in KeyAction::ALL {
+            let b = act.default_binding();
+            if act.is_single_key() {
+                assert!(parse_keycode(b).is_some(), "default {b} for {act:?} must parse");
+            } else {
+                let last = b.split('+').next_back().unwrap();
+                assert!(parse_keycode(last).is_some(), "default {b} for {act:?} must parse");
+            }
+        }
+    }
+}

@@ -31,7 +31,122 @@ pub enum KeyAction {
     NextWorldInFolder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCategory {
+    Movement,
+    Editing,
+    ViewAndWorlds,
+}
+
+impl KeyCategory {
+    pub const ALL: [Self; 3] = [Self::Movement, Self::Editing, Self::ViewAndWorlds];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Movement => "Movement & Camera",
+            Self::Editing => "Editing & Transforms",
+            Self::ViewAndWorlds => "View & Worlds",
+        }
+    }
+}
+
 impl KeyAction {
+    pub const ALL: [Self; 23] = [
+        Self::MoveForward,
+        Self::MoveBackward,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::MoveUp,
+        Self::MoveDown,
+        Self::Sprint,
+        Self::ToggleViewMode,
+        Self::Undo,
+        Self::Redo,
+        Self::Save,
+        Self::Copy,
+        Self::Cut,
+        Self::Paste,
+        Self::Delete,
+        Self::Deselect,
+        Self::RotateCW,
+        Self::Roll,
+        Self::FlipX,
+        Self::MirrorZ,
+        Self::ToggleBarriers,
+        Self::PrevWorldInFolder,
+        Self::NextWorldInFolder,
+    ];
+
+    pub fn category(self) -> KeyCategory {
+        match self {
+            Self::MoveForward
+            | Self::MoveBackward
+            | Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::Sprint
+            | Self::ToggleViewMode => KeyCategory::Movement,
+            Self::Undo
+            | Self::Redo
+            | Self::Save
+            | Self::Copy
+            | Self::Cut
+            | Self::Paste
+            | Self::Delete
+            | Self::Deselect
+            | Self::RotateCW
+            | Self::Roll
+            | Self::FlipX
+            | Self::MirrorZ => KeyCategory::Editing,
+            Self::ToggleBarriers | Self::PrevWorldInFolder | Self::NextWorldInFolder => {
+                KeyCategory::ViewAndWorlds
+            }
+        }
+    }
+
+    /// True for held movement keys that bind to a single physical key (no Ctrl/Alt chord).
+    pub fn is_single_key(self) -> bool {
+        matches!(
+            self,
+            Self::MoveForward
+                | Self::MoveBackward
+                | Self::MoveLeft
+                | Self::MoveRight
+                | Self::MoveUp
+                | Self::MoveDown
+                | Self::Sprint
+        )
+    }
+
+    pub fn default_binding(self) -> &'static str {
+        match self {
+            Self::MoveForward => "W",
+            Self::MoveBackward => "S",
+            Self::MoveLeft => "A",
+            Self::MoveRight => "D",
+            Self::MoveUp => "Space",
+            Self::MoveDown => "LShift",
+            Self::Sprint => "LControl",
+            Self::ToggleViewMode => "Tab",
+            Self::Undo => "Ctrl+Z",
+            Self::Redo => "Ctrl+Y",
+            Self::Save => "Ctrl+S",
+            Self::Copy => "Ctrl+C",
+            Self::Cut => "Ctrl+X",
+            Self::Paste => "Ctrl+V",
+            Self::Delete => "Delete",
+            Self::Deselect => "Ctrl+D",
+            Self::RotateCW => "E",
+            Self::Roll => "R",
+            Self::FlipX => "F",
+            Self::MirrorZ => "G",
+            Self::ToggleBarriers => "B",
+            Self::PrevWorldInFolder => ",",
+            Self::NextWorldInFolder => ".",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             KeyAction::MoveForward => "Move Forward",
@@ -123,6 +238,12 @@ impl FileMenuEscapeBehavior {
     }
 }
 
+pub const DEFAULT_ACCENT_COLOR: [u8; 3] = [0xFC, 0xA0, 0x02]; // #fca002
+
+fn default_accent_color() -> [u8; 3] {
+    DEFAULT_ACCENT_COLOR
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -154,6 +275,8 @@ pub struct AppConfig {
     pub show_ceiling: bool,
     pub show_floor_grid: bool,
     pub left_panel_style: PanelBackgroundStyle,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: [u8; 3],
     pub invalid_world_behavior: InvalidWorldBehavior,
     pub file_menu_escape_behavior: FileMenuEscapeBehavior,
     pub vsync: bool,
@@ -171,29 +294,9 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         let mut keybinds = BTreeMap::new();
-        keybinds.insert(KeyAction::MoveForward, "W".into());
-        keybinds.insert(KeyAction::MoveBackward, "S".into());
-        keybinds.insert(KeyAction::MoveLeft, "A".into());
-        keybinds.insert(KeyAction::MoveRight, "D".into());
-        keybinds.insert(KeyAction::MoveUp, "Space".into());
-        keybinds.insert(KeyAction::MoveDown, "LShift".into());
-        keybinds.insert(KeyAction::Sprint, "LControl".into());
-        keybinds.insert(KeyAction::ToggleViewMode, "Tab".into());
-        keybinds.insert(KeyAction::Undo, "Ctrl+Z".into());
-        keybinds.insert(KeyAction::Redo, "Ctrl+Y".into());
-        keybinds.insert(KeyAction::Save, "Ctrl+S".into());
-        keybinds.insert(KeyAction::Copy, "Ctrl+C".into());
-        keybinds.insert(KeyAction::Cut, "Ctrl+X".into());
-        keybinds.insert(KeyAction::Paste, "Ctrl+V".into());
-        keybinds.insert(KeyAction::Delete, "Delete".into());
-        keybinds.insert(KeyAction::Deselect, "Ctrl+D".into());
-        keybinds.insert(KeyAction::RotateCW, "E".into());
-        keybinds.insert(KeyAction::Roll, "R".into());
-        keybinds.insert(KeyAction::FlipX, "F".into());
-        keybinds.insert(KeyAction::MirrorZ, "G".into());
-        keybinds.insert(KeyAction::ToggleBarriers, "B".into());
-        keybinds.insert(KeyAction::PrevWorldInFolder, ",".into());
-        keybinds.insert(KeyAction::NextWorldInFolder, ".".into());
+        for act in KeyAction::ALL {
+            keybinds.insert(act, act.default_binding().to_string());
+        }
 
         Self {
             view_distance: 64,
@@ -219,6 +322,7 @@ impl Default for AppConfig {
             show_ceiling: false,
             show_floor_grid: true,
             left_panel_style: PanelBackgroundStyle::BlurredGlass,
+            accent_color: DEFAULT_ACCENT_COLOR,
             invalid_world_behavior: InvalidWorldBehavior::AskOpenInBrowser,
             file_menu_escape_behavior: FileMenuEscapeBehavior::HideMenu,
             vsync: true,
