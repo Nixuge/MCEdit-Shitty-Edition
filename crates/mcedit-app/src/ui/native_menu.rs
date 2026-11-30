@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
+#[cfg(target_os = "macos")]
 use muda::accelerator::{Accelerator, Code, Modifiers};
+#[cfg(target_os = "macos")]
 use muda::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,7 @@ impl MenuCommand {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub struct NativeMenuBar {
     #[allow(dead_code)]
     menu: Menu,
@@ -108,8 +111,11 @@ pub struct NativeMenuBar {
     trace_item: CheckMenuItem,
 }
 
+#[cfg(not(target_os = "macos"))]
+pub struct NativeMenuBar;
+
+#[cfg(target_os = "macos")]
 impl NativeMenuBar {
-    #[cfg(target_os = "macos")]
     pub fn init(config: &AppConfig, is_2d: bool) -> Option<Self> {
         let menu = Menu::new();
 
@@ -409,11 +415,6 @@ impl NativeMenuBar {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn init(_config: &AppConfig, _is_2d: bool) -> Option<Self> {
-        None
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn sync_state(
         &self,
@@ -455,5 +456,28 @@ impl NativeMenuBar {
         self.floor_grid_item.set_checked(config.show_floor_grid);
         self.reset_textures_item
             .set_enabled(config.resource_pack_path.is_some());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeMenuBar {
+    pub fn init(_config: &AppConfig, _is_2d: bool) -> Option<Self> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_state(
+        &self,
+        _config: &AppConfig,
+        _is_2d: bool,
+        _has_world: bool,
+        _busy: bool,
+        _can_undo: bool,
+        _can_redo: bool,
+        _has_selection: bool,
+        _has_clipboard: bool,
+        _show_perf: bool,
+        _tracing: bool,
+    ) {
     }
 }

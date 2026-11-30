@@ -16,6 +16,7 @@ const COMPRESSION_ZLIB: u8 = 2;
 #[derive(Debug)]
 pub struct RegionFile {
     path: PathBuf,
+    #[cfg(unix)]
     read_file: File,
     file_len: usize,
     offsets: [u32; CHUNKS_PER_REGION],
@@ -33,9 +34,11 @@ impl RegionFile {
             let mut file = File::create(&path)?;
             file.write_all(&[0u8; SECTOR_BYTES * HEADER_SECTORS])?;
             drop(file);
+            #[cfg(unix)]
             let read_file = File::open(&path)?;
             return Ok(Self {
                 path,
+                #[cfg(unix)]
                 read_file,
                 file_len: SECTOR_BYTES * HEADER_SECTORS,
                 offsets: [0; CHUNKS_PER_REGION],
@@ -51,6 +54,7 @@ impl RegionFile {
             // treat as empty in memory without mutating the file on disk during read-only opens.
             return Ok(Self {
                 path,
+                #[cfg(unix)]
                 read_file: file,
                 file_len,
                 offsets: [0; CHUNKS_PER_REGION],
@@ -89,6 +93,7 @@ impl RegionFile {
 
         Ok(Self {
             path,
+            #[cfg(unix)]
             read_file: file,
             file_len,
             offsets,
