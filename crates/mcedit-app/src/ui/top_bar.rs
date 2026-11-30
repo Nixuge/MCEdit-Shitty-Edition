@@ -9,8 +9,10 @@ pub fn draw(
     editor: &mut EditorState,
     renderer: &mut WorldRenderer,
 ) -> Option<MenuCommand> {
-    #[allow(unused_mut)]
+    #[cfg(not(target_os = "macos"))]
     let mut cmd: Option<MenuCommand> = None;
+    #[cfg(target_os = "macos")]
+    let cmd: Option<MenuCommand> = None;
 
     egui::Panel::top("top_menu_bar").show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
@@ -152,7 +154,7 @@ fn format_world_title(level_name: &str, root_path: &std::path::Path) -> String {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn menu_label_with_key<'a>(label: &'a str, binding: &str) -> std::borrow::Cow<'a, str> {
     let b = binding.trim();
     if b.is_empty() {
@@ -162,7 +164,21 @@ fn menu_label_with_key<'a>(label: &'a str, binding: &str) -> std::borrow::Cow<'a
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
+fn menu_toggle(
+    ui: &mut Ui,
+    checked: bool,
+    label: &str,
+    toggle_cmd: MenuCommand,
+    out: &mut Option<MenuCommand>,
+) {
+    let mut val = checked;
+    if ui.checkbox(&mut val, label).changed() {
+        *out = Some(toggle_cmd);
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn draw_in_window_menus(
     ui: &mut Ui,
     editor: &mut EditorState,
@@ -305,103 +321,128 @@ fn draw_in_window_menus(
     });
 
     ui.menu_button("View", |ui| {
-        let mut toggle = |checked: bool, label: &str, toggle_cmd: MenuCommand| {
-            let mut val = checked;
-            if ui.checkbox(&mut val, label).changed() {
-                cmd = Some(toggle_cmd);
-            }
-        };
-
         let view_2d_lbl = menu_label_with_key(
             "2D Chunk View",
             editor.config.binding_for(KeyAction::ToggleViewMode),
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.camera.mode == ViewMode::Chunk2D,
             view_2d_lbl.as_ref(),
             MenuCommand::Toggle2DView,
+            &mut cmd,
         );
         ui.separator();
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.fast_leaves,
             "Fast Leaves",
             MenuCommand::ToggleFastLeaves,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.rough_graphics,
             "Rough Graphics",
             MenuCommand::ToggleRoughGraphics,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_hidden_ores,
             "Show Hidden Ores",
             MenuCommand::ToggleHiddenOres,
+            &mut cmd,
         );
         let barriers_lbl = menu_label_with_key(
             "Show Barrier Blocks",
             editor.config.binding_for(KeyAction::ToggleBarriers),
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_barriers,
             barriers_lbl.as_ref(),
             MenuCommand::ToggleBarriers,
+            &mut cmd,
         );
         ui.separator();
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_entities,
             "Show Entities",
             MenuCommand::ToggleEntities,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_block_entities,
             "Show Block Entities",
             MenuCommand::ToggleBlockEntities,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_sign_text,
             "Show Sign Text",
             MenuCommand::ToggleSignText,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_sign_commands,
             "Show Sign Commands",
             MenuCommand::ToggleSignCommands,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_entity_labels,
             "Show Entity Names & Textures",
             MenuCommand::ToggleEntityLabels,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_block_hud,
             "Show Looked-At Block HUD (WAILA)",
             MenuCommand::ToggleBlockHud,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_chunk_borders,
             "Show Chunk Borders",
             MenuCommand::ToggleChunkBorders,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.show_floor_grid,
             "Show World Chunk Grid",
             MenuCommand::ToggleFloorGrid,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             editor.config.black_skybox,
             "Black Skybox",
             MenuCommand::ToggleBlackSkybox,
+            &mut cmd,
         );
         ui.separator();
-        toggle(
+        menu_toggle(
+            ui,
             editor.show_profiler_overlay,
             "Performance Overlay (F3)",
             MenuCommand::TogglePerfOverlay,
+            &mut cmd,
         );
-        toggle(
+        menu_toggle(
+            ui,
             mcedit_core::profiler::trace_enabled(),
             "Record Trace (F4)",
             MenuCommand::ToggleTrace,
+            &mut cmd,
         );
         ui.separator();
         if ui.button("Load Resource Pack...").clicked() {
@@ -466,5 +507,13 @@ mod tests {
         assert_eq!(nav.stepped_index(1), Some(2));
         assert_eq!(nav.stepped_index(-2), Some(2));
         assert_eq!(nav.stepped_index(2), Some(0));
+    }
+
+    #[test]
+    fn in_window_menu_helpers_compile_on_all_platforms() {
+        assert_eq!(menu_label_with_key("Save", "Ctrl+S").as_ref(), "Save (Ctrl+S)");
+        assert_eq!(menu_label_with_key("Save", "  ").as_ref(), "Save");
+        let _fn_ptr: fn(&mut Ui, &mut EditorState, &mut WorldRenderer) -> Option<MenuCommand> =
+            draw_in_window_menus;
     }
 }
