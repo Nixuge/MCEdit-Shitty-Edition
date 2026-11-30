@@ -51,7 +51,7 @@ impl SelectionState {
 /// Port of MCEdit-Unified's `EditorTool.findBestTrackingPlane(face)`:
 /// Zeroes out the camera vector along `face.axis()` and returns the axis (`0..3`)
 /// with the largest absolute camera vector component.
-pub fn find_best_tracking_dim(face: Face, camera_forward: Vec3) -> usize {
+fn find_best_tracking_dim(face: Face, camera_forward: Vec3) -> usize {
     let mut cv = camera_forward.abs().to_array();
     cv[face.axis()] = 0.0;
     if cv[0] >= cv[1] && cv[0] >= cv[2] {
@@ -323,11 +323,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
                 min_c.0 = min_c.0.min(cp.0);
                 max_c.0 = max_c.0.max(cp.0);
             }
-            let (min_y, max_y) = editor
-                .world
-                .as_ref()
-                .map(|w| (w.min_y(), w.max_y()))
-                .unwrap_or((0, 256));
+            let (min_y, max_y) = editor.world_y_bounds();
             editor.selection.box_ = Some(BoundingBox {
                 min: glam::IVec3::new(min_c.cx() * 16, min_y, min_c.cz() * 16),
                 max: glam::IVec3::new((max_c.cx() + 1) * 16, max_y, (max_c.cz() + 1) * 16),

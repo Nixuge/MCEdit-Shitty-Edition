@@ -1,24 +1,26 @@
-use crate::anvil::region::RegionFile;
+use crate::anvil::common::{
+    RegionCacheMap, VERSION_ANVIL, acquire_session_lock, check_session_lock, compounds_to_nbt_list,
+    delete_player_from_root, extract_compounds, get_cached_region, get_nibble_i8,
+    list_chunks_in_dir, list_regions_in_dir, load_players_from_root, now_millis,
+    read_cached_chunk_nbt, repair_region_dirs, resolve_world_dir, save_level_metadata,
+    save_player_to_dir,
+};
 use crate::legacy_mapper::LegacyIdMapper;
 use ahash::AHashMap;
-use glam::{DVec3, IVec3};
-use mcedit_core::section::{LIGHT_BYTES, SECTION_VOLUME, get_nibble, set_nibble};
+use glam::IVec3;
+use mcedit_core::section::{LIGHT_BYTES, SECTION_VOLUME, set_nibble};
 use mcedit_core::{
     BiomeStorage, BlockRegistry, BlockStateId, Chunk, ChunkPos, ChunkSection, DimensionId,
     FormatError, FormatResult, LodChunkSurface, LodChunkVoxels, PlayerData, RepairReport,
-    WorldFormat, WorldMetadata, lod_non_opaque_priority, tinted_map_color,
+    WorldFormat, WorldMetadata, tinted_map_color, vote_lod_subcube,
 };
 use mcedit_nbt::{Compression, Endianness, NbtCompound, NbtList, NbtTag, read_nbt, write_nbt};
 use parking_lot::{Mutex, RwLock};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-const VERSION_ANVIL: i32 = 19133;
 const MAX_PRE113_DATA_VERSION: i32 = 1451; // Java 1.12.2 is 1343; 1.13 snapshots start at 1451+
-
-type RegionCacheMap = AHashMap<(DimensionId, i32, i32), Arc<RwLock<RegionFile>>>;
+const PRE113_PLAYER_DIRS: &[&str] = &["playerdata", "players"];
 
 pub struct AnvilPre113Format {
     root: PathBuf,
@@ -28,14 +30,19 @@ pub struct AnvilPre113Format {
 }
 
 impl AnvilPre113Format {
+    pub(crate) fn from_root(root: PathBuf, reg: &BlockRegistry) -> Self {
+        Self {
+            root,
+            mapper: RwLock::new(LegacyIdMapper::from_registry(reg)),
+            region_cache: RwLock::new(AHashMap::new()),
+            session_timestamp: Mutex::new(0),
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>, reg: &BlockRegistry) -> FormatResult<Self> {
         let root = resolve_world_dir(path.as_ref())?;
         let level_dat = root.join("level.dat");
-        if !level_dat.exists() {
-            return Err(FormatError::UnsupportedFormat(root.display().to_string()));
-        }
-        // Reject Bedrock/Old Pocket directories
-        if root.join("chunks.dat").exists() || root.join("db").is_dir() {
+        if !level_dat.exists() || root.join("chunks.dat").exists() || root.join("db").is_dir() {
             return Err(FormatError::UnsupportedFormat(root.display().to_string()));
         }
 
@@ -56,36 +63,11 @@ impl AnvilPre113Format {
             && dv > MAX_PRE113_DATA_VERSION
         {
             return Err(FormatError::UnsupportedVersion(format!(
-                "Java 1.13+ post-flattening world (DataVersion {dv}) is not yet implemented; planned for AnvilPost113Format"
+                "Java 1.13+ post-flattening world (DataVersion {dv}); use AnvilPost113Format"
             )));
         }
 
-        Ok(Self {
-            root,
-            mapper: RwLock::new(LegacyIdMapper::from_registry(reg)),
-            region_cache: RwLock::new(AHashMap::new()),
-            session_timestamp: Mutex::new(0),
-        })
-    }
-
-    fn get_cached_region(
-        &self,
-        dim: DimensionId,
-        rx: i32,
-        rz: i32,
-        create_if_missing: bool,
-    ) -> FormatResult<Option<Arc<RwLock<RegionFile>>>> {
-        let key = (dim, rx, rz);
-        if let Some(rf) = self.region_cache.read().get(&key) {
-            return Ok(Some(rf.clone()));
-        }
-        let rpath = self.region_path(dim, rx, rz);
-        if !create_if_missing && !rpath.exists() {
-            return Ok(None);
-        }
-        let rf = Arc::new(RwLock::new(RegionFile::open_or_create(&rpath)?));
-        let mut cache = self.region_cache.write();
-        Ok(Some(cache.entry(key).or_insert(rf).clone()))
+        Ok(Self::from_root(root, reg))
     }
 
     pub fn create_new(
@@ -149,6 +131,141 @@ impl AnvilPre113Format {
     fn region_path(&self, dim: DimensionId, rx: i32, rz: i32) -> PathBuf {
         self.region_dir(dim).join(format!("r.{rx}.{rz}.mca"))
     }
+
+    fn read_chunk_root(
+        &self,
+        dim: DimensionId,
+        pos: ChunkPos,
+    ) -> FormatResult<Option<NbtCompound>> {
+        let (rx, rz) = pos.region_pos();
+        let Some(raw) = read_cached_chunk_nbt(
+            &self.region_cache,
+            dim,
+            pos,
+            self.region_path(dim, rx, rz),
+        )?
+        else {
+            return Ok(None);
+        };
+        mcedit_core::profiler::add(
+            mcedit_core::profiler::Counter::UncompressedNbtBytes,
+            raw.len() as u64,
+        );
+        let (_, root) = {
+            let _p = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::NbtParse);
+            read_nbt(&raw, Endianness::Big)?
+        };
+        mcedit_core::profiler::add(mcedit_core::profiler::Counter::ChunksDiskLoaded, 1);
+        Ok(Some(root))
+    }
+
+    fn decode_chunk_nbt(
+        &self,
+        pos: ChunkPos,
+        mut root: NbtCompound,
+        mut resolve_block: impl FnMut(u16, u8) -> BlockStateId,
+    ) -> FormatResult<Chunk> {
+        let _d = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::ChunkDecode);
+        let Some(NbtTag::Compound(mut level)) = root.remove("Level") else {
+            return Err(FormatError::Corrupt(
+                "chunk missing Level compound".to_string(),
+            ));
+        };
+
+        let mut chunk = Chunk::new(pos, 0, 15);
+        chunk.terrain_populated = level.get_bool("TerrainPopulated").unwrap_or(true);
+
+        if let Some(arr) = level.get_byte_array("Biomes")
+            && arr.len() >= 256
+        {
+            let mut cols = [1u8; 256];
+            for (i, &b) in arr[..256].iter().enumerate() {
+                cols[i] = b as u8;
+            }
+            chunk.biomes = BiomeStorage::Columns2D(Box::new(cols));
+        }
+        level.remove("Biomes");
+
+        if let Some(hm) = level.get_int_array("HeightMap")
+            && hm.len() >= 256
+        {
+            chunk.heightmap.copy_from_slice(&hm[..256]);
+        }
+        level.remove("HeightMap");
+
+        if let Some(NbtTag::List(ents)) = level.remove("Entities") {
+            chunk.entities = extract_compounds(ents);
+        }
+        if let Some(NbtTag::List(bes)) = level.remove("TileEntities") {
+            chunk.block_entities = extract_compounds(bes);
+        }
+        if let Some(NbtTag::List(tts)) = level.remove("TileTicks") {
+            chunk.tile_ticks = extract_compounds(tts);
+        }
+
+        if let Some(NbtTag::List(sec_list)) = level.remove("Sections") {
+            for item in sec_list.items() {
+                let NbtTag::Compound(sec_nbt) = item else {
+                    continue;
+                };
+                let sy = sec_nbt.get_byte("Y").unwrap_or(0) as i32;
+                let blocks = sec_nbt.get_byte_array("Blocks");
+                let add = sec_nbt
+                    .get_byte_array("Add")
+                    .filter(|a| a.len() == LIGHT_BYTES);
+                let data = sec_nbt
+                    .get_byte_array("Data")
+                    .filter(|d| d.len() == LIGHT_BYTES);
+
+                let mut section = ChunkSection::new_empty();
+                if let Some(b_arr) = blocks
+                    && b_arr.len() == SECTION_VOLUME
+                {
+                    for y in 0..16 {
+                        let y_off = y << 8;
+                        for z in 0..16 {
+                            let yz_off = y_off | (z << 4);
+                            for x in 0..16 {
+                                let i = yz_off | x;
+                                let low_id = (b_arr[i] as u8) as u16;
+                                let high_id = add
+                                    .map(|a| (get_nibble_i8(a, i) as u16) << 8)
+                                    .unwrap_or(0);
+                                let full_id = low_id | high_id;
+                                if full_id != 0 {
+                                    let dval = data.map(|d| get_nibble_i8(d, i)).unwrap_or(0);
+                                    let sid = resolve_block(full_id, dval);
+                                    if sid != BlockStateId::AIR {
+                                        section.set_block(x, y, z, sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(bl) = sec_nbt.get_byte_array("BlockLight")
+                    && bl.len() == LIGHT_BYTES
+                {
+                    for (i, &v) in bl.iter().enumerate() {
+                        section.block_light[i] = v as u8;
+                    }
+                }
+                if let Some(sl) = sec_nbt.get_byte_array("SkyLight")
+                    && sl.len() == LIGHT_BYTES
+                {
+                    for (i, &v) in sl.iter().enumerate() {
+                        section.sky_light[i] = v as u8;
+                    }
+                }
+                chunk.sections.insert(sy, section);
+            }
+        }
+
+        chunk.extra_nbt = level;
+        chunk.dirty = false;
+        Ok(chunk)
+    }
 }
 
 impl WorldFormat for AnvilPre113Format {
@@ -189,7 +306,8 @@ impl WorldFormat for AnvilPre113Format {
     }
 
     fn load_metadata(&self) -> FormatResult<WorldMetadata> {
-        let (_, raw_nbt) = mcedit_nbt::read_nbt_file(self.root.join("level.dat"), Endianness::Big)?;
+        let (_, raw_nbt) =
+            mcedit_nbt::read_nbt_file(self.root.join("level.dat"), Endianness::Big)?;
         let data = raw_nbt
             .get_compound("Data")
             .ok_or_else(|| FormatError::Corrupt("level.dat missing Data".to_string()))?;
@@ -218,53 +336,15 @@ impl WorldFormat for AnvilPre113Format {
     }
 
     fn save_metadata(&self, meta: &WorldMetadata) -> FormatResult<()> {
-        let mut m = meta.clone();
-        m.sync_to_nbt();
-        mcedit_nbt::write_nbt_file(
-            self.root.join("level.dat"),
-            "",
-            &m.raw_nbt,
-            Endianness::Big,
-            Compression::Gzip,
-        )?;
-        Ok(())
+        save_level_metadata(&self.root, meta)
     }
 
     fn list_chunks(&self, dim: DimensionId) -> FormatResult<Vec<ChunkPos>> {
-        let rdir = self.region_dir(dim);
-        if !rdir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut chunks = Vec::new();
-        for entry in fs::read_dir(&rdir)?.flatten() {
-            let path = entry.path();
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str())
-                && let Some((rx, rz)) = parse_region_filename(fname)
-                && let Ok(rf) = RegionFile::open_or_create(&path)
-            {
-                for (lx, lz) in rf.list_present() {
-                    chunks.push(ChunkPos::new(rx * 32 + lx as i32, rz * 32 + lz as i32));
-                }
-            }
-        }
-        Ok(chunks)
+        list_chunks_in_dir(&self.region_dir(dim))
     }
 
     fn list_regions(&self, dim: DimensionId) -> FormatResult<Vec<(i32, i32)>> {
-        let rdir = self.region_dir(dim);
-        if !rdir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut regs = Vec::new();
-        for entry in fs::read_dir(&rdir)?.flatten() {
-            let path = entry.path();
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str())
-                && let Some((rx, rz)) = parse_region_filename(fname)
-            {
-                regs.push((rx, rz));
-            }
-        }
-        Ok(regs)
+        list_regions_in_dir(&self.region_dir(dim))
     }
 
     fn load_chunk(
@@ -273,147 +353,13 @@ impl WorldFormat for AnvilPre113Format {
         pos: ChunkPos,
         registry: &mut BlockRegistry,
     ) -> FormatResult<Option<Chunk>> {
-        let (rx, rz) = pos.region_pos();
-        let Some(rf_arc) = self.get_cached_region(dim, rx, rz, false)? else {
+        let Some(root) = self.read_chunk_root(dim, pos)? else {
             return Ok(None);
         };
-        let (lx, lz) = pos.region_local();
-        let Some(raw) = rf_arc.read().read_chunk_nbt(lx, lz)? else {
-            return Ok(None);
-        };
-
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::UncompressedNbtBytes, raw.len() as u64);
-        let (_, mut root) = {
-            let _p = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::NbtParse);
-            read_nbt(&raw, Endianness::Big)?
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::ChunksDiskLoaded, 1);
-        let _d = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::ChunkDecode);
-        let Some(NbtTag::Compound(mut level)) = root.remove("Level") else {
-            return Err(FormatError::Corrupt("chunk missing Level compound".to_string()));
-        };
-
-        let mut chunk = Chunk::new(pos, 0, 15);
-        chunk.terrain_populated = level.get_bool("TerrainPopulated").unwrap_or(true);
-
-        if let Some(arr) = level.get_byte_array("Biomes")
-            && arr.len() >= 256
-        {
-            let mut cols = [1u8; 256];
-            for (i, &b) in arr[..256].iter().enumerate() {
-                cols[i] = b as u8;
-            }
-            chunk.biomes = BiomeStorage::Columns2D(cols);
-        }
-        level.remove("Biomes");
-
-        if let Some(hm) = level.get_int_array("HeightMap")
-            && hm.len() >= 256
-        {
-            chunk.heightmap.copy_from_slice(&hm[..256]);
-        }
-        level.remove("HeightMap");
-
-        if let Some(NbtTag::List(ents)) = level.remove("Entities") {
-            chunk.entities = ents
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-        if let Some(NbtTag::List(bes)) = level.remove("TileEntities") {
-            chunk.block_entities = bes
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-        if let Some(NbtTag::List(tts)) = level.remove("TileTicks") {
-            chunk.tile_ticks = tts
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-
-        if let Some(NbtTag::List(sec_list)) = level.remove("Sections") {
-            let mut mapper = self.mapper.write();
-            for item in sec_list.items() {
-                let NbtTag::Compound(sec_nbt) = item else {
-                    continue;
-                };
-                let sy = sec_nbt.get_byte("Y").unwrap_or(0) as i32;
-                let blocks = sec_nbt.get_byte_array("Blocks");
-                let add = sec_nbt.get_byte_array("Add");
-                let data = sec_nbt.get_byte_array("Data");
-
-                let mut section = ChunkSection::new_empty();
-                if let Some(b_arr) = blocks
-                    && b_arr.len() == SECTION_VOLUME
-                {
-                    for y in 0..16 {
-                        for z in 0..16 {
-                            for x in 0..16 {
-                                let i = (y << 8) | (z << 4) | x;
-                                let low_id = (b_arr[i] as u8) as u16;
-                                let high_id = add
-                                    .filter(|a| a.len() == LIGHT_BYTES)
-                                    .map(|a| {
-                                        let u8_slice = unsafe {
-                                            std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len())
-                                        };
-                                        (get_nibble(u8_slice, i) as u16) << 8
-                                    })
-                                    .unwrap_or(0);
-                                let full_id = low_id | high_id;
-                                let dval = data
-                                    .filter(|d| d.len() == LIGHT_BYTES)
-                                    .map(|d| {
-                                        let u8_slice = unsafe {
-                                            std::slice::from_raw_parts(d.as_ptr() as *const u8, d.len())
-                                        };
-                                        get_nibble(u8_slice, i)
-                                    })
-                                    .unwrap_or(0);
-
-                                if full_id != 0 || dval != 0 {
-                                    let sid = mapper.to_canonical(full_id, dval, registry);
-                                    section.set_block(x, y, z, sid);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(bl) = sec_nbt.get_byte_array("BlockLight")
-                    && bl.len() == LIGHT_BYTES
-                {
-                    for (i, &v) in bl.iter().enumerate() {
-                        section.block_light[i] = v as u8;
-                    }
-                }
-                if let Some(sl) = sec_nbt.get_byte_array("SkyLight")
-                    && sl.len() == LIGHT_BYTES
-                {
-                    for (i, &v) in sl.iter().enumerate() {
-                        section.sky_light[i] = v as u8;
-                    }
-                }
-                chunk.sections.insert(sy, section);
-            }
-        }
-
-        chunk.extra_nbt = level;
-        chunk.dirty = false;
+        let mut mapper = self.mapper.write();
+        let chunk = self.decode_chunk_nbt(pos, root, |full_id, dval| {
+            mapper.to_canonical(full_id, dval, registry)
+        })?;
         Ok(Some(chunk))
     }
 
@@ -423,139 +369,13 @@ impl WorldFormat for AnvilPre113Format {
         pos: ChunkPos,
         _registry: &BlockRegistry,
     ) -> FormatResult<Option<Chunk>> {
-        let (rx, rz) = pos.region_pos();
-        let Some(rf_arc) = self.get_cached_region(dim, rx, rz, false)? else {
+        let Some(root) = self.read_chunk_root(dim, pos)? else {
             return Ok(None);
         };
-        let (lx, lz) = pos.region_local();
-        let Some(raw) = rf_arc.read().read_chunk_nbt(lx, lz)? else {
-            return Ok(None);
-        };
-
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::UncompressedNbtBytes, raw.len() as u64);
-        let (_, mut root) = {
-            let _p = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::NbtParse);
-            read_nbt(&raw, Endianness::Big)?
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::ChunksDiskLoaded, 1);
-        let _d = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::ChunkDecode);
-        let Some(NbtTag::Compound(mut level)) = root.remove("Level") else {
-            return Err(FormatError::Corrupt("chunk missing Level compound".to_string()));
-        };
-
-        let mut chunk = Chunk::new(pos, 0, 15);
-        chunk.terrain_populated = level.get_bool("TerrainPopulated").unwrap_or(true);
-
-        if let Some(arr) = level.get_byte_array("Biomes")
-            && arr.len() >= 256
-        {
-            let mut cols = [1u8; 256];
-            for (i, &b) in arr[..256].iter().enumerate() {
-                cols[i] = b as u8;
-            }
-            chunk.biomes = BiomeStorage::Columns2D(cols);
-        }
-        level.remove("Biomes");
-
-        if let Some(hm) = level.get_int_array("HeightMap")
-            && hm.len() >= 256
-        {
-            chunk.heightmap.copy_from_slice(&hm[..256]);
-        }
-        level.remove("HeightMap");
-
-        if let Some(NbtTag::List(ents)) = level.remove("Entities") {
-            chunk.entities = ents
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-        if let Some(NbtTag::List(bes)) = level.remove("TileEntities") {
-            chunk.block_entities = bes
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-        if let Some(NbtTag::List(tts)) = level.remove("TileTicks") {
-            chunk.tile_ticks = tts
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Compound(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
-
-        if let Some(NbtTag::List(sec_list)) = level.remove("Sections") {
-            let mapper = self.mapper.read();
-            for item in sec_list.items() {
-                let NbtTag::Compound(sec_nbt) = item else {
-                    continue;
-                };
-                let sy = sec_nbt.get_byte("Y").unwrap_or(0) as i32;
-                let blocks = sec_nbt.get_byte_array("Blocks");
-                let add = sec_nbt.get_byte_array("Add");
-                let data = sec_nbt.get_byte_array("Data");
-
-                let mut section = ChunkSection::new_empty();
-                if let Some(b_arr) = blocks
-                    && b_arr.len() == SECTION_VOLUME
-                {
-                    let add_u8 = add.filter(|a| a.len() == LIGHT_BYTES).map(|a| unsafe {
-                        std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len())
-                    });
-                    let data_u8 = data.filter(|d| d.len() == LIGHT_BYTES).map(|d| unsafe {
-                        std::slice::from_raw_parts(d.as_ptr() as *const u8, d.len())
-                    });
-                    for y in 0..16 {
-                        for z in 0..16 {
-                            for x in 0..16 {
-                                let i = (y << 8) | (z << 4) | x;
-                                let low_id = (b_arr[i] as u8) as u16;
-                                let high_id = add_u8
-                                    .map(|a| (get_nibble(a, i) as u16) << 8)
-                                    .unwrap_or(0);
-                                let full_id = low_id | high_id;
-                                if full_id != 0 {
-                                    let dval = data_u8.map(|d| get_nibble(d, i)).unwrap_or(0);
-                                    let sid = mapper.to_canonical_readonly(full_id, dval);
-                                    if sid != mcedit_core::BlockStateId::AIR {
-                                        section.set_block(x, y, z, sid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(bl) = sec_nbt.get_byte_array("BlockLight")
-                    && bl.len() == LIGHT_BYTES
-                {
-                    for (i, &v) in bl.iter().enumerate() {
-                        section.block_light[i] = v as u8;
-                    }
-                }
-                if let Some(sl) = sec_nbt.get_byte_array("SkyLight")
-                    && sl.len() == LIGHT_BYTES
-                {
-                    for (i, &v) in sl.iter().enumerate() {
-                        section.sky_light[i] = v as u8;
-                    }
-                }
-                chunk.sections.insert(sy, section);
-            }
-        }
-        chunk.extra_nbt = level;
-        chunk.dirty = false;
+        let mapper = self.mapper.read();
+        let chunk = self.decode_chunk_nbt(pos, root, |full_id, dval| {
+            mapper.to_canonical_readonly(full_id, dval)
+        })?;
         Ok(Some(chunk))
     }
 
@@ -565,20 +385,9 @@ impl WorldFormat for AnvilPre113Format {
         pos: ChunkPos,
         registry: &BlockRegistry,
     ) -> FormatResult<Option<LodChunkSurface>> {
-        let (rx, rz) = pos.region_pos();
-        let Some(rf_arc) = self.get_cached_region(dim, rx, rz, false)? else {
+        let Some(mut root) = self.read_chunk_root(dim, pos)? else {
             return Ok(None);
         };
-        let (lx, lz) = pos.region_local();
-        let Some(raw) = rf_arc.read().read_chunk_nbt(lx, lz)? else {
-            return Ok(None);
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::UncompressedNbtBytes, raw.len() as u64);
-        let (_, mut root) = {
-            let _p = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::NbtParse);
-            read_nbt(&raw, Endianness::Big)?
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::ChunksDiskLoaded, 1);
         let _d = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::ChunkDecode);
         let Some(NbtTag::Compound(mut level)) = root.remove("Level") else {
             return Ok(None);
@@ -599,7 +408,7 @@ impl WorldFormat for AnvilPre113Format {
                     _ => None,
                 })
                 .collect();
-            secs.sort_by_key(|b| std::cmp::Reverse(b.0)); // Top section downward
+            secs.sort_by_key(|b| std::cmp::Reverse(b.0));
 
             let mapper = self.mapper.read();
             for (sy, sec_nbt) in secs {
@@ -612,18 +421,12 @@ impl WorldFormat for AnvilPre113Format {
                 if b_arr.len() != SECTION_VOLUME {
                     continue;
                 }
-                let add_u8 = sec_nbt
+                let add = sec_nbt
                     .get_byte_array("Add")
-                    .filter(|a| a.len() == LIGHT_BYTES)
-                    .map(|a| unsafe {
-                        std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len())
-                    });
-                let data_u8 = sec_nbt
+                    .filter(|a| a.len() == LIGHT_BYTES);
+                let data = sec_nbt
                     .get_byte_array("Data")
-                    .filter(|d| d.len() == LIGHT_BYTES)
-                    .map(|d| unsafe {
-                        std::slice::from_raw_parts(d.as_ptr() as *const u8, d.len())
-                    });
+                    .filter(|d| d.len() == LIGHT_BYTES);
                 let base_y = sy * 16;
 
                 for ly in (0..16).rev() {
@@ -640,12 +443,12 @@ impl WorldFormat for AnvilPre113Format {
                             }
                             let i = y_off | col_idx;
                             let low_id = (b_arr[i] as u8) as u16;
-                            let high_id = add_u8
-                                .map(|a| (get_nibble(a, i) as u16) << 8)
+                            let high_id = add
+                                .map(|a| (get_nibble_i8(a, i) as u16) << 8)
                                 .unwrap_or(0);
                             let full_id = low_id | high_id;
                             if full_id != 0 {
-                                let dval = data_u8.map(|d| get_nibble(d, i)).unwrap_or(0);
+                                let dval = data.map(|d| get_nibble_i8(d, i)).unwrap_or(0);
                                 let sid = mapper.to_canonical_readonly(full_id, dval);
                                 let meta = registry.get_meta(sid);
                                 if !meta.is_air && (!hide_barriers || !meta.is_barrier) {
@@ -676,20 +479,9 @@ impl WorldFormat for AnvilPre113Format {
         step: u8,
         registry: &BlockRegistry,
     ) -> FormatResult<Option<LodChunkVoxels>> {
-        let (rx, rz) = pos.region_pos();
-        let Some(rf_arc) = self.get_cached_region(dim, rx, rz, false)? else {
+        let Some(mut root) = self.read_chunk_root(dim, pos)? else {
             return Ok(None);
         };
-        let (lx, lz) = pos.region_local();
-        let Some(raw) = rf_arc.read().read_chunk_nbt(lx, lz)? else {
-            return Ok(None);
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::UncompressedNbtBytes, raw.len() as u64);
-        let (_, mut root) = {
-            let _p = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::NbtParse);
-            read_nbt(&raw, Endianness::Big)?
-        };
-        mcedit_core::profiler::add(mcedit_core::profiler::Counter::ChunksDiskLoaded, 1);
         let _d = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::ChunkDecode);
         let Some(NbtTag::Compound(mut level)) = root.remove("Level") else {
             return Ok(None);
@@ -718,18 +510,12 @@ impl WorldFormat for AnvilPre113Format {
                 if b_arr.len() != SECTION_VOLUME {
                     continue;
                 }
-                let add_u8 = sec_nbt
+                let add = sec_nbt
                     .get_byte_array("Add")
-                    .filter(|a| a.len() == LIGHT_BYTES)
-                    .map(|a| unsafe {
-                        std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len())
-                    });
-                let data_u8 = sec_nbt
+                    .filter(|a| a.len() == LIGHT_BYTES);
+                let data = sec_nbt
                     .get_byte_array("Data")
-                    .filter(|d| d.len() == LIGHT_BYTES)
-                    .map(|d| unsafe {
-                        std::slice::from_raw_parts(d.as_ptr() as *const u8, d.len())
-                    });
+                    .filter(|d| d.len() == LIGHT_BYTES);
 
                 let base_cy = (sy as usize) * sub_y_per_sec;
                 for scy in 0..sub_y_per_sec {
@@ -739,71 +525,20 @@ impl WorldFormat for AnvilPre113Format {
                         let lz0 = cz * s;
                         for cx in 0..xz_cells {
                             let lx0 = cx * s;
-                            let mut chosen = BlockStateId::AIR;
-                            let mut best_other = BlockStateId::AIR;
-                            let mut best_other_prio = 0u8;
-
-                            // Top-down layer by layer so surface blocks (grass over dirt, OR water
-                            // at Y=62 over shallow seabed/riverbed at Y=60..61) take precedence.
-                            for dy in (0..s).rev() {
-                                let y_off = (ly0 + dy) << 8;
-                                let mut layer_opaque = BlockStateId::AIR;
-                                let mut layer_opaque_count = 0u16;
-                                let mut layer_liquid = BlockStateId::AIR;
-                                let mut layer_liquid_count = 0u16;
-                                for dz in 0..s {
-                                    let yz_off = y_off | ((lz0 + dz) << 4);
-                                    for dx in 0..s {
-                                        let i = yz_off | (lx0 + dx);
-                                        let low_id = (b_arr[i] as u8) as u16;
-                                        let high_id = add_u8
-                                            .map(|a| (get_nibble(a, i) as u16) << 8)
-                                            .unwrap_or(0);
-                                        let full_id = low_id | high_id;
-                                        if full_id == 0 {
-                                            continue;
-                                        }
-                                        let dval = data_u8.map(|d| get_nibble(d, i)).unwrap_or(0);
-                                        let sid = mapper.to_canonical_readonly(full_id, dval);
-                                        if sid == BlockStateId::AIR {
-                                            continue;
-                                        }
-                                        let meta = registry.get_meta(sid);
-                                        if meta.is_air || (hide_barriers && meta.is_barrier) {
-                                            continue;
-                                        }
-                                        if meta.is_full_opaque_cube {
-                                            if layer_opaque == BlockStateId::AIR {
-                                                layer_opaque = sid;
-                                            }
-                                            layer_opaque_count += 1;
-                                        } else if meta.is_liquid {
-                                            if layer_liquid == BlockStateId::AIR {
-                                                layer_liquid = sid;
-                                            }
-                                            layer_liquid_count += 1;
-                                        } else {
-                                            let prio = lod_non_opaque_priority(meta);
-                                            if prio > best_other_prio {
-                                                best_other = sid;
-                                                best_other_prio = prio;
-                                            }
-                                        }
-                                    }
+                            let chosen = vote_lod_subcube(s, registry, hide_barriers, |dx, dy, dz| {
+                                let i = ((ly0 + dy) << 8) | ((lz0 + dz) << 4) | (lx0 + dx);
+                                let low_id = (b_arr[i] as u8) as u16;
+                                let high_id = add
+                                    .map(|a| (get_nibble_i8(a, i) as u16) << 8)
+                                    .unwrap_or(0);
+                                let full_id = low_id | high_id;
+                                if full_id == 0 {
+                                    BlockStateId::AIR
+                                } else {
+                                    let dval = data.map(|d| get_nibble_i8(d, i)).unwrap_or(0);
+                                    mapper.to_canonical_readonly(full_id, dval)
                                 }
-                                if layer_opaque_count > 0 || layer_liquid_count > 0 {
-                                    chosen = if layer_liquid_count > layer_opaque_count {
-                                        layer_liquid
-                                    } else {
-                                        layer_opaque
-                                    };
-                                    break;
-                                }
-                            }
-
-                            if chosen == BlockStateId::AIR {
-                                chosen = best_other;
-                            }
+                            });
                             if chosen != BlockStateId::AIR {
                                 out.set_cell(cx, cy, cz, chosen);
                             }
@@ -823,7 +558,15 @@ impl WorldFormat for AnvilPre113Format {
         registry: &BlockRegistry,
     ) -> FormatResult<()> {
         let (rx, rz) = chunk.pos.region_pos();
-        let rf_arc = self.get_cached_region(dim, rx, rz, true)?.unwrap();
+        let rf_arc = get_cached_region(
+            &self.region_cache,
+            dim,
+            rx,
+            rz,
+            self.region_path(dim, rx, rz),
+            true,
+        )?
+        .unwrap();
 
         let mut level = chunk.extra_nbt.clone();
         level.insert("xPos", chunk.pos.cx());
@@ -853,36 +596,9 @@ impl WorldFormat for AnvilPre113Format {
         }
         level.insert("Biomes", NbtTag::ByteArray(biome_bytes));
         level.insert("HeightMap", NbtTag::IntArray(chunk.heightmap.to_vec()));
-
-        let ents = NbtList::from_items(
-            chunk
-                .entities
-                .iter()
-                .cloned()
-                .map(NbtTag::Compound)
-                .collect(),
-        )?;
-        level.insert("Entities", ents);
-
-        let bes = NbtList::from_items(
-            chunk
-                .block_entities
-                .iter()
-                .cloned()
-                .map(NbtTag::Compound)
-                .collect(),
-        )?;
-        level.insert("TileEntities", bes);
-
-        let tts = NbtList::from_items(
-            chunk
-                .tile_ticks
-                .iter()
-                .cloned()
-                .map(NbtTag::Compound)
-                .collect(),
-        )?;
-        level.insert("TileTicks", tts);
+        level.insert("Entities", compounds_to_nbt_list(&chunk.entities)?);
+        level.insert("TileEntities", compounds_to_nbt_list(&chunk.block_entities)?);
+        level.insert("TileTicks", compounds_to_nbt_list(&chunk.tile_ticks)?);
 
         let mapper = self.mapper.read();
         let mut sec_tags = Vec::new();
@@ -900,7 +616,7 @@ impl WorldFormat for AnvilPre113Format {
                     for x in 0..16 {
                         let i = (y << 8) | (z << 4) | x;
                         let sid = sec.get_block(x, y, z);
-                        if sid != mcedit_core::BlockStateId::AIR {
+                        if sid != BlockStateId::AIR {
                             let (bid, dval) = mapper.to_legacy(sid, registry);
                             blocks_arr[i] = (bid & 0xFF) as u8 as i8;
                             if bid > 255 {
@@ -951,7 +667,15 @@ impl WorldFormat for AnvilPre113Format {
 
     fn delete_chunk(&self, dim: DimensionId, pos: ChunkPos) -> FormatResult<()> {
         let (rx, rz) = pos.region_pos();
-        let Some(rf_arc) = self.get_cached_region(dim, rx, rz, false)? else {
+        let Some(rf_arc) = get_cached_region(
+            &self.region_cache,
+            dim,
+            rx,
+            rz,
+            self.region_path(dim, rx, rz),
+            false,
+        )?
+        else {
             return Ok(());
         };
         let (lx, lz) = pos.region_local();
@@ -960,152 +684,27 @@ impl WorldFormat for AnvilPre113Format {
     }
 
     fn load_players(&self) -> FormatResult<Vec<PlayerData>> {
-        let mut out = Vec::new();
-        // Singleplayer from level.dat
-        let (_, level_nbt) = mcedit_nbt::read_nbt_file(self.root.join("level.dat"), Endianness::Big)?;
-        if let Some(data) = level_nbt.get_compound("Data")
-            && let Some(player_nbt) = data.get_compound("Player")
-        {
-            let mut p = PlayerData {
-                id: "Player".to_string(),
-                display_name: "Player (Singleplayer)".to_string(),
-                is_singleplayer: true,
-                dimension: DimensionId::Overworld,
-                pos: DVec3::ZERO,
-                rotation: [0.0, 0.0],
-                raw_nbt: player_nbt.clone(),
-                dirty: false,
-            };
-            p.sync_from_nbt();
-            out.push(p);
-        }
-
-        // Multiplayer playerdata/ (*.dat) or legacy players/
-        for dir_name in ["playerdata", "players"] {
-            let pdir = self.root.join(dir_name);
-            if !pdir.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(&pdir)?.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("dat")
-                    && let Ok((_, pnbt)) = mcedit_nbt::read_nbt_file(&path, Endianness::Big)
-                {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let mut p = PlayerData {
-                        id: stem.clone(),
-                        display_name: stem,
-                        is_singleplayer: false,
-                        dimension: DimensionId::Overworld,
-                        pos: DVec3::ZERO,
-                        rotation: [0.0, 0.0],
-                        raw_nbt: pnbt,
-                        dirty: false,
-                    };
-                    p.sync_from_nbt();
-                    out.push(p);
-                }
-            }
-        }
-        Ok(out)
+        load_players_from_root(&self.root, PRE113_PLAYER_DIRS)
     }
 
     fn save_player(&self, player: &PlayerData) -> FormatResult<()> {
-        if player.is_singleplayer {
-            return Ok(());
-        }
-        let pdir = self.root.join("playerdata");
-        fs::create_dir_all(&pdir)?;
-        let mut p = player.clone();
-        p.sync_to_nbt();
-        mcedit_nbt::write_nbt_file(
-            pdir.join(format!("{}.dat", p.id)),
-            "",
-            &p.raw_nbt,
-            Endianness::Big,
-            Compression::Gzip,
-        )?;
-        Ok(())
+        save_player_to_dir(&self.root.join("playerdata"), player)
     }
 
     fn delete_player(&self, id: &str) -> FormatResult<()> {
-        for dir_name in ["playerdata", "players"] {
-            let path = self.root.join(dir_name).join(format!("{id}.dat"));
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-        }
-        Ok(())
+        delete_player_from_root(&self.root, PRE113_PLAYER_DIRS, id)
     }
 
     fn acquire_session_lock(&self) -> FormatResult<()> {
-        let ts = now_millis();
-        *self.session_timestamp.lock() = ts;
-        fs::write(self.root.join("session.lock"), ts.to_be_bytes())?;
-        Ok(())
+        acquire_session_lock(&self.root, &self.session_timestamp)
     }
 
     fn check_session_lock(&self) -> FormatResult<bool> {
-        let lock_path = self.root.join("session.lock");
-        if !lock_path.exists() {
-            return Ok(true);
-        }
-        let bytes = fs::read(&lock_path)?;
-        if bytes.len() != 8 {
-            return Ok(false);
-        }
-        let disk_ts = i64::from_be_bytes(bytes.try_into().unwrap());
-        let expected = *self.session_timestamp.lock();
-        Ok(expected == 0 || disk_ts == expected)
+        check_session_lock(&self.root, &self.session_timestamp)
     }
 
     fn repair_regions(&self, dim: DimensionId) -> FormatResult<RepairReport> {
         self.region_cache.write().retain(|(d, _, _), _| *d != dim);
-        let rdir = self.region_dir(dim);
-        let mut total = RepairReport::default();
-        if !rdir.is_dir() {
-            return Ok(total);
-        }
-        for entry in fs::read_dir(&rdir)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("mca") {
-                let rep = RegionFile::repair(&path)?;
-                total.files_scanned += rep.files_scanned;
-                total.files_repaired += rep.files_repaired;
-                total.chunks_recovered += rep.chunks_recovered;
-                total.chunks_lost += rep.chunks_lost;
-            }
-        }
-        Ok(total)
+        repair_region_dirs(&[self.region_dir(dim)])
     }
-}
-
-fn resolve_world_dir(path: &Path) -> FormatResult<PathBuf> {
-    if path.is_file()
-        && path.file_name().and_then(|s| s.to_str()) == Some("level.dat")
-        && let Some(parent) = path.parent()
-    {
-        return Ok(parent.to_path_buf());
-    }
-    if path.is_dir() {
-        return Ok(path.to_path_buf());
-    }
-    Err(FormatError::UnsupportedFormat(path.display().to_string()))
-}
-
-fn parse_region_filename(fname: &str) -> Option<(i32, i32)> {
-    let stem = fname.strip_prefix("r.")?.strip_suffix(".mca")?;
-    let (rx_s, rz_s) = stem.split_once('.')?;
-    Some((rx_s.parse().ok()?, rz_s.parse().ok()?))
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

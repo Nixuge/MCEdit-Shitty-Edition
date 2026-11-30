@@ -1,16 +1,18 @@
 use crate::config::{AppConfig, FileMenuEscapeBehavior, KeyAction, PanelBackgroundStyle};
 use crate::editor::EditorState;
-use crate::tools::{
-    ToolId, brush, chunk, clone, compare, fill, filter, nbt_explorer, player, select, teleport,
+use crate::keybinds::{
+    action_matches, format_captured_keybind, is_action_held, is_modifier_key, keycode_to_name,
 };
+use crate::tools::{ToolId, brush, chunk, clone, fill, player, select, teleport};
 use crate::ui::create_world::CreateWorldDraft;
-use crate::ui::native_menu::{MenuCommand, NativeMenuBar};
+use crate::ui::native_menu::{MenuCommand, MenuSyncState, NativeMenuBar};
 use crate::ui::world_info::WorldInfoDraft;
+use crate::ui::world_labels::WorldLabelsCache;
 use crate::ui::{
-    block_picker, clipboard_panel, create_world, settings_dialog, status_bar, toolbar, top_bar,
-    welcome, world_info, world_labels,
+    block_picker, clipboard_panel, create_world, left_panel, modals, profiler_overlay,
+    settings_dialog, status_bar, toolbar, top_bar, waila_hud, welcome, world_info,
 };
-use glam::{IVec3, Vec2};
+use glam::Vec2;
 use mcedit_core::TransformOp;
 use mcedit_render::{
     CameraInputs, OverlayMeshBuilder, TextureAtlas, ViewMode, WorldRenderer,
@@ -18,7 +20,8 @@ use mcedit_render::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};use winit::application::ApplicationHandler;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -28,41 +31,16 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) enum UserEvent {
+    #[cfg(target_os = "macos")]
     Menu(muda::MenuEvent),
+    #[cfg(target_os = "linux")]
     WaylandHover(bool),
+    #[cfg(target_os = "linux")]
     WaylandDrop {
         path: Option<PathBuf>,
         offer_ptr: usize,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MenuSyncState {
-    is_2d: bool,
-    has_world: bool,
-    busy: bool,
-    can_undo: bool,
-    can_redo: bool,
-    has_selection: bool,
-    has_clipboard: bool,
-    fast_leaves: bool,
-    rough_graphics: bool,
-    show_hidden_ores: bool,
-    show_barriers: bool,
-    show_entities: bool,
-    show_block_entities: bool,
-    show_sign_text: bool,
-    show_sign_commands: bool,
-    show_entity_labels: bool,
-    show_block_hud: bool,
-    show_chunk_borders: bool,
-    show_floor_grid: bool,
-    black_skybox: bool,
-    has_resource_pack: bool,
-    show_perf: bool,
-    tracing: bool,
 }
 
 struct GpuState {
@@ -84,6 +62,7 @@ pub struct McEditApp {
     last_menu_sync: Option<MenuSyncState>,
     editor: EditorState,
     overlays: OverlayMeshBuilder,
+    labels_cache: WorldLabelsCache,
     held_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     pending_mod_rebind: Option<KeyCode>,
@@ -97,6 +76,7 @@ pub struct McEditApp {
     applied_vsync: bool,
     initial_world: Option<PathBuf>,
     hovered_drop_file: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     wayland_hovering: bool,
     #[cfg(target_os = "linux")]
     event_proxy: EventLoopProxy<UserEvent>,
@@ -111,11 +91,15 @@ impl McEditApp {
             .map_err(|e| e.to_string())?;
         event_loop.set_control_flow(ControlFlow::Poll);
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let proxy = event_loop.create_proxy();
-        let menu_proxy = proxy.clone();
-        muda::MenuEvent::set_event_handler(Some(move |event| {
-            let _ = menu_proxy.send_event(UserEvent::Menu(event));
-        }));
+        #[cfg(target_os = "macos")]
+        {
+            let menu_proxy = proxy;
+            muda::MenuEvent::set_event_handler(Some(move |event| {
+                let _ = menu_proxy.send_event(UserEvent::Menu(event));
+            }));
+        }
 
         let config = AppConfig::load();
         let vsync = config.vsync;
@@ -134,6 +118,7 @@ impl McEditApp {
             last_menu_sync: None,
             editor: EditorState::new(config),
             overlays: OverlayMeshBuilder::default(),
+            labels_cache: WorldLabelsCache::default(),
             held_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
             pending_mod_rebind: None,
@@ -147,6 +132,7 @@ impl McEditApp {
             applied_vsync: vsync,
             initial_world,
             hovered_drop_file: None,
+            #[cfg(target_os = "linux")]
             wayland_hovering: false,
             #[cfg(target_os = "linux")]
             event_proxy: proxy,
@@ -294,58 +280,51 @@ impl McEditApp {
         let Some(menu) = &self.native_menu else {
             return;
         };
-        let state = MenuSyncState {
-            is_2d: self.editor.camera.mode == ViewMode::Chunk2D,
-            has_world: self.editor.world.is_some(),
-            busy: self.editor.jobs.is_busy(),
-            can_undo: self
-                .editor
-                .world
-                .as_ref()
-                .is_some_and(|w| w.undo_stack.can_undo()),
-            can_redo: self
-                .editor
-                .world
-                .as_ref()
-                .is_some_and(|w| w.undo_stack.can_redo()),
-            has_selection: self.editor.selection.box_.is_some(),
-            has_clipboard: !self.editor.copy_stack.is_empty(),
-            fast_leaves: self.editor.config.fast_leaves,
-            rough_graphics: self.editor.config.rough_graphics,
-            show_hidden_ores: self.editor.config.show_hidden_ores,
-            show_barriers: self.editor.config.show_barriers,
-            show_entities: self.editor.config.show_entities,
-            show_block_entities: self.editor.config.show_block_entities,
-            show_sign_text: self.editor.config.show_sign_text,
-            show_sign_commands: self.editor.config.show_sign_commands,
-            show_entity_labels: self.editor.config.show_entity_labels,
-            show_block_hud: self.editor.config.show_block_hud,
-            show_chunk_borders: self.editor.config.show_chunk_borders,
-            show_floor_grid: self.editor.config.show_floor_grid,
-            black_skybox: self.editor.config.black_skybox,
-            has_resource_pack: self.editor.config.resource_pack_path.is_some(),
-            show_perf: self.editor.show_profiler_overlay,
-            tracing: mcedit_core::profiler::trace_enabled(),
-        };
+        let state = MenuSyncState::from_editor(&self.editor);
         if self.last_menu_sync == Some(state) {
             return;
         }
         self.last_menu_sync = Some(state);
-        menu.sync_state(
-            &self.editor.config,
-            state.is_2d,
-            state.has_world,
-            state.busy,
-            state.can_undo,
-            state.can_redo,
-            state.has_selection,
-            state.has_clipboard,
-            state.show_perf,
-            state.tracing,
-        );
+        menu.sync_state(&state);
+    }
+
+    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .editor
+            .world
+            .as_ref()
+            .is_some_and(|w| w.has_unsaved_changes())
+        {
+            self.editor.confirm_quit_open = true;
+        } else {
+            event_loop.exit();
+        }
+    }
+
+    fn handle_dropped_path(&mut self, path: PathBuf) {
+        if self.editor.jobs.is_busy() {
+            self.editor
+                .set_toast("Wait for current operation to finish before opening a world.");
+        } else if let Some(gpu) = &mut self.gpu {
+            let drop_to_compare = self.editor.world.is_some()
+                && self.editor.active_tool == ToolId::Compare
+                && self.editor.should_show_left_panel();
+            if drop_to_compare {
+                self.editor.open_compare_world(&path, &mut gpu.renderer);
+            } else {
+                self.editor.open_world(&path, &mut gpu.renderer);
+                self.sync_native_menu();
+            }
+        } else {
+            self.initial_world = Some(path);
+        }
     }
 
     fn handle_menu_command(&mut self, cmd: MenuCommand, event_loop: &ActiveEventLoop) {
+        if cmd == MenuCommand::Quit {
+            self.request_quit(event_loop);
+            return;
+        }
         let Some(gpu) = &mut self.gpu else {
             return;
         };
@@ -377,18 +356,7 @@ impl McEditApp {
             MenuCommand::CloseWorld => {
                 self.editor.close_world(&mut gpu.renderer);
             }
-            MenuCommand::Quit => {
-                if self
-                    .editor
-                    .world
-                    .as_ref()
-                    .is_some_and(|w| w.has_unsaved_changes())
-                {
-                    self.editor.confirm_quit_open = true;
-                } else {
-                    event_loop.exit();
-                }
-            }
+            MenuCommand::Quit => unreachable!(),
             MenuCommand::Undo => self.editor.undo(&mut gpu.renderer),
             MenuCommand::Redo => self.editor.redo(&mut gpu.renderer),
             MenuCommand::Copy => self.editor.copy_selection(),
@@ -461,7 +429,7 @@ impl McEditApp {
             }
             MenuCommand::ToggleFloorGrid => {
                 self.editor.config.show_floor_grid = !self.editor.config.show_floor_grid;
-                self.editor.chunk_grid_dirty = true;
+                self.editor.mark_chunk_grid_dirty();
                 self.editor.config.save();
             }
             MenuCommand::ToggleBlackSkybox => {
@@ -511,45 +479,34 @@ impl McEditApp {
         }
     }
 
-    fn handle_shortcut(&mut self, code: KeyCode) -> bool {
-        let Some(gpu) = &mut self.gpu else {
+    fn handle_shortcut(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) -> bool {
+        if self.gpu.is_none() {
             return false;
-        };
+        }
         let mods = self.modifiers;
 
-        // Configurable editing & global shortcuts
+        // Configurable editing & global shortcuts mapped onto MenuCommand
         let cmd = mods.control_key() || mods.super_key();
         if cmd && mods.shift_key() && code == KeyCode::KeyZ {
-            self.editor.redo(&mut gpu.renderer);
+            self.handle_menu_command(MenuCommand::Redo, event_loop);
             return true;
         }
-        if action_matches(&self.editor.config, KeyAction::Undo, code, mods) {
-            self.editor.undo(&mut gpu.renderer);
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Redo, code, mods) {
-            self.editor.redo(&mut gpu.renderer);
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Save, code, mods) {
-            self.editor.save_world_async();
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Copy, code, mods) {
-            self.editor.copy_selection();
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Cut, code, mods) {
-            self.editor.cut_selection(&mut gpu.renderer);
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Paste, code, mods) {
-            self.editor.paste_from_clipboard();
-            return true;
-        }
-        if action_matches(&self.editor.config, KeyAction::Deselect, code, mods) {
-            self.editor.selection.clear();
-            return true;
+        const SHORTCUT_MENU_MAP: [(KeyAction, MenuCommand); 9] = [
+            (KeyAction::Undo, MenuCommand::Undo),
+            (KeyAction::Redo, MenuCommand::Redo),
+            (KeyAction::Save, MenuCommand::SaveWorld),
+            (KeyAction::Copy, MenuCommand::Copy),
+            (KeyAction::Cut, MenuCommand::Cut),
+            (KeyAction::Paste, MenuCommand::Paste),
+            (KeyAction::Deselect, MenuCommand::Deselect),
+            (KeyAction::ToggleViewMode, MenuCommand::Toggle2DView),
+            (KeyAction::ToggleBarriers, MenuCommand::ToggleBarriers),
+        ];
+        for (action, menu_cmd) in SHORTCUT_MENU_MAP {
+            if action_matches(&self.editor.config, action, code, mods) {
+                self.handle_menu_command(menu_cmd, event_loop);
+                return true;
+            }
         }
 
         if self.editor.world.is_some()
@@ -562,7 +519,9 @@ impl McEditApp {
                 code,
                 mods,
             ) {
-                self.editor.step_folder_world(-1, &mut gpu.renderer);
+                if let Some(gpu) = &mut self.gpu {
+                    self.editor.step_folder_world(-1, &mut gpu.renderer);
+                }
                 return true;
             }
             if action_matches(
@@ -571,40 +530,20 @@ impl McEditApp {
                 code,
                 mods,
             ) {
-                self.editor.step_folder_world(1, &mut gpu.renderer);
+                if let Some(gpu) = &mut self.gpu {
+                    self.editor.step_folder_world(1, &mut gpu.renderer);
+                }
                 return true;
             }
         }
 
-        if action_matches(&self.editor.config, KeyAction::ToggleViewMode, code, mods) {
-            self.editor.camera.mode = match self.editor.camera.mode {
-                ViewMode::Perspective3D => ViewMode::Chunk2D,
-                ViewMode::Chunk2D => ViewMode::Perspective3D,
-            };
-            return true;
-        }
-
-        if action_matches(&self.editor.config, KeyAction::ToggleBarriers, code, mods) {
-            self.editor.config.show_barriers = !self.editor.config.show_barriers;
-            mcedit_core::set_hide_barriers(!self.editor.config.show_barriers);
-            self.editor.config.save();
-            self.editor.invalidate_all_meshes(&mut gpu.renderer);
-            let state = if self.editor.config.show_barriers {
-                "Shown"
-            } else {
-                "Hidden"
-            };
-            self.editor.set_toast(format!("Barrier blocks: {state}"));
-            return true;
-        }
-
         if self.editor.active_tool == ToolId::Select
             && (action_matches(&self.editor.config, KeyAction::Delete, code, mods)
-                || (action_binding(&self.editor.config, KeyAction::Delete) == "Delete"
+                || (self.editor.config.binding_for(KeyAction::Delete) == "Delete"
                     && code == KeyCode::Backspace
                     && mods.is_empty()))
         {
-            self.editor.delete_selected_blocks(&mut gpu.renderer);
+            self.handle_menu_command(MenuCommand::DeleteBlocks, event_loop);
             return true;
         }
 
@@ -656,11 +595,11 @@ impl McEditApp {
 
         match code {
             KeyCode::F3 => {
-                self.editor.show_profiler_overlay = !self.editor.show_profiler_overlay;
+                self.handle_menu_command(MenuCommand::TogglePerfOverlay, event_loop);
                 true
             }
             KeyCode::F4 => {
-                self.editor.toggle_trace();
+                self.handle_menu_command(MenuCommand::ToggleTrace, event_loop);
                 true
             }
             KeyCode::F11 => {
@@ -730,7 +669,9 @@ impl McEditApp {
                 true
             }
             KeyCode::Enter => {
-                if self.editor.active_tool == ToolId::Clone {
+                if self.editor.active_tool == ToolId::Clone
+                    && let Some(gpu) = &mut self.gpu
+                {
                     clone::commit_clone(&mut self.editor, &mut gpu.renderer);
                     return true;
                 }
@@ -744,6 +685,7 @@ impl McEditApp {
                     if self.editor.config.file_menu_escape_behavior
                         == FileMenuEscapeBehavior::CloseWorld
                         && self.editor.world.is_some()
+                        && let Some(gpu) = &mut self.gpu
                     {
                         self.editor.close_world(&mut gpu.renderer);
                     }
@@ -757,7 +699,9 @@ impl McEditApp {
                     self.editor.selection.clear();
                     self.editor.left_panel_open = false;
                 } else if self.editor.active_tool != ToolId::Select {
-                    if self.editor.active_tool == ToolId::Compare {
+                    if self.editor.active_tool == ToolId::Compare
+                        && let Some(gpu) = &mut self.gpu
+                    {
                         self.editor.close_compare_world(&mut gpu.renderer);
                     }
                     self.editor.active_tool = ToolId::Select;
@@ -796,9 +740,8 @@ impl McEditApp {
             }
             ToolId::Brush => {
                 self.editor.brush.is_painting = true;
-                if let Some(center) = self.editor.brush_target_pos() {
-                    brush::handle_paint_at(&mut self.editor, center, false, &mut gpu.renderer);
-                }
+                let center = self.editor.brush_target_pos();
+                brush::handle_paint_at(&mut self.editor, center, false, &mut gpu.renderer);
             }
             ToolId::Clone => {
                 if let Some(bp) = hit_pos {
@@ -821,7 +764,8 @@ impl McEditApp {
                 }
             }
             ToolId::Teleport => {
-                let bp = hit_pos.unwrap_or_else(|| self.editor.selection_target_pos(ray_origin, ray_dir));
+                let bp = hit_pos
+                    .unwrap_or_else(|| self.editor.selection_target_pos(ray_origin, ray_dir));
                 teleport::handle_left_click(&mut self.editor, bp);
             }
             _ => {}
@@ -905,7 +849,7 @@ impl McEditApp {
                     || self.held_keys.contains(&KeyCode::ArrowRight),
                 up: is_action_held(cfg, &self.held_keys, KeyAction::MoveUp),
                 down: is_action_held(cfg, &self.held_keys, KeyAction::MoveDown)
-                    || (action_binding(cfg, KeyAction::MoveDown) == "LShift"
+                    || (cfg.binding_for(KeyAction::MoveDown) == "LShift"
                         && self.held_keys.contains(&KeyCode::ShiftRight)),
                 sprint: is_action_held(cfg, &self.held_keys, KeyAction::Sprint),
                 brake: false,
@@ -919,7 +863,8 @@ impl McEditApp {
             gpu.surface_config.width as f32,
             gpu.surface_config.height as f32,
         );
-        let max_ray_dist = ((self.editor.config.view_distance.clamp(2, 1024) * 16).max(2048)) as f32;
+        let max_ray_dist =
+            ((self.editor.config.view_distance.clamp(2, 1024) * 16).max(2048)) as f32;
         let egui_wants_ptr = gpu.egui_state.egui_ctx().is_pointer_over_egui();
         if !egui_wants_ptr && !self.right_mouse_down {
             let (origin, dir) = self.editor.camera.screen_ray(self.cursor_pos, vp_size);
@@ -939,12 +884,11 @@ impl McEditApp {
         // Handle active left drag for Select / Brush
         if self.left_mouse_down && !egui_wants_ptr && !self.right_mouse_down {
             if self.editor.active_tool == ToolId::Select {
-                let (origin, dir) = self.editor.camera.screen_ray(self.cursor_pos, vp_size);
-                select::handle_left_drag(&mut self.editor, origin, dir);
-            } else if self.editor.active_tool == ToolId::Brush
-                && self.editor.brush.is_painting
-                && let Some(center) = self.editor.brush_target_pos()
-            {
+                if let Some((origin, dir)) = self.editor.cursor_ray {
+                    select::handle_left_drag(&mut self.editor, origin, dir);
+                }
+            } else if self.editor.active_tool == ToolId::Brush && self.editor.brush.is_painting {
+                let center = self.editor.brush_target_pos();
                 brush::handle_paint_at(&mut self.editor, center, true, &mut gpu.renderer);
             }
         }
@@ -963,15 +907,15 @@ impl McEditApp {
         );
         let egui_ctx = gpu.egui_state.egui_ctx();
         let obfuscate_tick = (egui_ctx.input(|i| i.time) * 14.0) as u64;
-        let (sign_text_mesh, sign_has_obfuscated) =
-            world_labels::build_sign_text_mesh(&self.editor, obfuscate_tick);
-        if sign_has_obfuscated {
-            egui_ctx.request_repaint_after(std::time::Duration::from_millis(75));
-        }
-        gpu.renderer.set_sign_text_mesh(
+        if self.labels_cache.sync_sign_text_mesh(
+            &self.editor,
+            &mut gpu.renderer,
             &gpu.device,
-            (!sign_text_mesh.is_empty()).then_some(&sign_text_mesh),
-        );
+            &gpu.queue,
+            obfuscate_tick,
+        ) {
+            egui_ctx.request_repaint_after(Duration::from_millis(75));
+        }
 
         let Some(win) = &self.window else {
             return;
@@ -1026,77 +970,41 @@ impl McEditApp {
         let atlas_tex_id = gpu.atlas_egui_tex.id();
         let fps = self.fps_ema;
         let mut left_panel_rect: Option<egui::Rect> = None;
+        let mut pending_menu_cmd: Option<MenuCommand> = None;
         let mut full_output = gpu.egui_state.egui_ctx().run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             settings_dialog::apply_accent_visuals(&ctx, self.editor.config.accent_color);
-            world_labels::draw(&ctx, &self.editor, vp_size, atlas_tex_id);
-            top_bar::draw(ui, &mut self.editor, &mut gpu.renderer);
+            self.labels_cache
+                .draw(&ctx, &self.editor, vp_size, atlas_tex_id);
+            if let Some(cmd) = top_bar::draw(ui, &mut self.editor, &mut gpu.renderer) {
+                pending_menu_cmd = Some(cmd);
+            }
             toolbar::draw(ui, &mut self.editor);
-            status_bar::draw(ui, &self.editor, &gpu.renderer, fps);
+            status_bar::draw(ui, &self.editor, &gpu.renderer, &mut self.labels_cache, fps);
             clipboard_panel::draw(ui, &mut self.editor);
             welcome::draw(ui, &mut self.editor, &mut gpu.renderer);
-
-            if (self.editor.world.is_some() || self.editor.jobs.is_busy())
-                && self.editor.should_show_left_panel()
-            {
-                let panel_frame = match self.editor.config.left_panel_style {
-                    PanelBackgroundStyle::BlurredGlass => {
-                        egui::Frame::side_top_panel(ui.style())
-                            .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 24, 138))
-                    }
-                    PanelBackgroundStyle::Transparent => {
-                        egui::Frame::side_top_panel(ui.style())
-                            .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 24, 175))
-                    }
-                    PanelBackgroundStyle::Solid => egui::Frame::side_top_panel(ui.style()),
-                };
-                let panel_resp = egui::Panel::left("tool_panel")
-                    .default_size(250.0)
-                    .frame(panel_frame)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            match self.editor.active_tool {
-                                ToolId::Select => {
-                                    select::draw_panel(ui, &mut self.editor, &mut gpu.renderer);
-                                }
-                                ToolId::Fill => {
-                                    fill::draw_panel(ui, &mut self.editor, &mut gpu.renderer);
-                                }
-                                ToolId::Clone | ToolId::Import => {
-                                    clone::draw_panel(ui, &mut self.editor, &mut gpu.renderer);
-                                }
-                                ToolId::Brush => brush::draw_panel(ui, &mut self.editor),
-                                ToolId::Chunk => {
-                                    chunk::draw_panel(ui, &mut self.editor, &mut gpu.renderer);
-                                }
-                                ToolId::NbtExplorer => nbt_explorer::draw_panel(ui, &mut self.editor),
-                                ToolId::Player => player::draw_player_panel(ui, &mut self.editor),
-                                ToolId::Spawn => player::draw_spawn_panel(ui, &mut self.editor),
-                                ToolId::Filter => filter::draw_panel(ui, &mut self.editor),
-                                ToolId::Teleport => teleport::draw_panel(ui, &mut self.editor),
-                                ToolId::Compare => {
-                                    compare::draw_panel(ui, &mut self.editor, &mut gpu.renderer);
-                                }
-                            }
-                        });
-                    });
-                left_panel_rect = Some(panel_resp.response.rect);
-            }
+            left_panel_rect = left_panel::draw(ui, &mut self.editor, &mut gpu.renderer);
 
             let viewport_rect = ui.available_rect_before_wrap();
-            crate::ui::waila_hud::draw(&ctx, &self.editor, viewport_rect, atlas_tex_id);
+            waila_hud::draw(&ctx, &self.editor, viewport_rect, atlas_tex_id);
 
-            block_picker::draw(&ctx, &mut self.editor, Some(atlas_tex_id));
+            block_picker::draw(&ctx, &mut self.editor, atlas_tex_id);
             world_info::draw(&ctx, &mut self.editor, &mut gpu.renderer);
             create_world::draw(&ctx, &mut self.editor, &mut gpu.renderer);
             settings_dialog::draw(&ctx, &mut self.editor, &mut gpu.renderer);
-            draw_file_menu_modal(&ctx, &mut self.editor, &mut gpu.renderer);
-            draw_analysis_modal(&ctx, &mut self.editor);
-            draw_job_modal(&ctx, &mut self.editor);
-            draw_quit_modal(&ctx, &mut self.editor);
-            draw_invalid_world_modal(&ctx, &mut self.editor, &mut gpu.renderer);
-            crate::ui::profiler_overlay::draw(&ctx, &mut self.editor, &gpu.renderer);
-            if self.hovered_drop_file.is_some() || self.wayland_hovering {
+            if let Some(cmd) = modals::draw_file_menu_modal(&ctx, &mut self.editor) {
+                pending_menu_cmd = Some(cmd);
+            }
+            modals::draw_analysis_modal(&ctx, &mut self.editor);
+            modals::draw_job_modal(&ctx, &mut self.editor);
+            modals::draw_quit_modal(&ctx, &mut self.editor);
+            modals::draw_invalid_world_modal(&ctx, &mut self.editor, &mut gpu.renderer);
+            profiler_overlay::draw(&ctx, &mut self.editor, &gpu.renderer);
+            #[cfg(target_os = "linux")]
+            let wayland_hover = self.wayland_hovering;
+            #[cfg(not(target_os = "linux"))]
+            let wayland_hover = false;
+            if self.hovered_drop_file.is_some() || wayland_hover {
                 let label = self
                     .hovered_drop_file
                     .as_ref()
@@ -1223,7 +1131,7 @@ impl McEditApp {
         {
             use mcedit_core::profiler::{self, Counter, FrameSample, Stage};
             profiler::record(Stage::FramePresent, present_dur);
-            let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
+            let ms = |d: Duration| d.as_secs_f32() * 1000.0;
             profiler::push_frame(FrameSample {
                 total_ms: dt * 1000.0,
                 pump_ms: ms(pump_dur),
@@ -1253,7 +1161,11 @@ impl McEditApp {
             );
         }
 
-        self.sync_native_menu();
+        if let Some(cmd) = pending_menu_cmd {
+            self.handle_menu_command(cmd, event_loop);
+        } else {
+            self.sync_native_menu();
+        }
     }
 }
 
@@ -1286,40 +1198,26 @@ impl ApplicationHandler<UserEvent> for McEditApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let _ = event_loop;
         match event {
+            #[cfg(target_os = "macos")]
             UserEvent::Menu(menu_ev) => {
                 if let Some(cmd) = MenuCommand::from_id(menu_ev.id.as_ref()) {
                     self.handle_menu_command(cmd, event_loop);
                 }
             }
+            #[cfg(target_os = "linux")]
             UserEvent::WaylandHover(hovering) => {
                 self.wayland_hovering = hovering;
             }
+            #[cfg(target_os = "linux")]
             UserEvent::WaylandDrop { path, offer_ptr } => {
                 self.wayland_hovering = false;
-                #[cfg(target_os = "linux")]
                 if let Some(dnd) = &self.wayland_dnd {
                     dnd.finish_offer(offer_ptr);
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = offer_ptr;
                 if let Some(p) = path {
-                    if self.editor.jobs.is_busy() {
-                        self.editor
-                            .set_toast("Wait for current operation to finish before opening a world.");
-                    } else if let Some(gpu) = &mut self.gpu {
-                        let drop_to_compare = self.editor.world.is_some()
-                            && self.editor.active_tool == ToolId::Compare
-                            && self.editor.should_show_left_panel();
-                        if drop_to_compare {
-                            self.editor.open_compare_world(&p, &mut gpu.renderer);
-                        } else {
-                            self.editor.open_world(&p, &mut gpu.renderer);
-                            self.sync_native_menu();
-                        }
-                    } else {
-                        self.initial_world = Some(p);
-                    }
+                    self.handle_dropped_path(p);
                 }
             }
         }
@@ -1471,34 +1369,10 @@ impl ApplicationHandler<UserEvent> for McEditApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovered_drop_file = None;
-                if self.editor.jobs.is_busy() {
-                    self.editor
-                        .set_toast("Wait for current operation to finish before opening a world.");
-                } else if let Some(gpu) = &mut self.gpu {
-                    let drop_to_compare = self.editor.world.is_some()
-                        && self.editor.active_tool == ToolId::Compare
-                        && self.editor.should_show_left_panel();
-                    if drop_to_compare {
-                        self.editor.open_compare_world(&path, &mut gpu.renderer);
-                    } else {
-                        self.editor.open_world(&path, &mut gpu.renderer);
-                        self.sync_native_menu();
-                    }
-                } else {
-                    self.initial_world = Some(path);
-                }
+                self.handle_dropped_path(path);
             }
             WindowEvent::CloseRequested => {
-                if self
-                    .editor
-                    .world
-                    .as_ref()
-                    .is_some_and(|w| w.has_unsaved_changes())
-                {
-                    self.editor.confirm_quit_open = true;
-                } else {
-                    event_loop.exit();
-                }
+                self.request_quit(event_loop);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu
@@ -1511,9 +1385,6 @@ impl ApplicationHandler<UserEvent> for McEditApp {
                     gpu.renderer
                         .resize(&gpu.device, new_size.width, new_size.height);
                 }
-            }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = Vec2::new(position.x as f32, position.y as f32);
@@ -1610,7 +1481,7 @@ impl ApplicationHandler<UserEvent> for McEditApp {
                         .is_some_and(|g| g.egui_state.egui_ctx().egui_wants_keyboard_input());
                     match event.state {
                         ElementState::Pressed => {
-                            if !egui_kb && !self.handle_shortcut(code) {
+                            if !egui_kb && !self.handle_shortcut(code, event_loop) {
                                 self.held_keys.insert(code);
                             }
                         }
@@ -1628,580 +1499,9 @@ impl ApplicationHandler<UserEvent> for McEditApp {
     }
 }
 
-fn draw_file_menu_modal(
-    ctx: &egui::Context,
-    editor: &mut EditorState,
-    renderer: &mut WorldRenderer,
-) {
-    if !editor.file_menu_open {
-        return;
-    }
-    let mut open = editor.file_menu_open;
-    let mut close_now = false;
-    egui::Window::new("File Menu")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(260.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.vertical_centered_justified(|ui| {
-                if ui.button("Open World...").clicked() {
-                    close_now = true;
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        editor.open_world(&dir, renderer);
-                    }
-                }
-                if ui.button("Open level.dat...").clicked() {
-                    close_now = true;
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("level.dat", &["dat"])
-                        .pick_file()
-                    {
-                        editor.open_world(&file, renderer);
-                    }
-                }
-                if ui.button("Create New World...").clicked() {
-                    close_now = true;
-                    editor.create_world = Some(CreateWorldDraft::default());
-                }
-
-                ui.separator();
-                let has_world = editor.world.is_some();
-                if ui
-                    .add_enabled(
-                        has_world && !editor.jobs.is_busy(),
-                        egui::Button::new("Save World"),
-                    )
-                    .clicked()
-                {
-                    close_now = true;
-                    editor.save_world_async();
-                }
-                if ui
-                    .add_enabled(has_world, egui::Button::new("World Info..."))
-                    .clicked()
-                {
-                    close_now = true;
-                    if let Some(w) = &editor.world {
-                        editor.world_info = Some(WorldInfoDraft::from_world(w));
-                    }
-                }
-                if ui
-                    .add_enabled(has_world, egui::Button::new("Close World"))
-                    .clicked()
-                {
-                    close_now = true;
-                    editor.close_world(renderer);
-                }
-
-                ui.separator();
-                if ui.button("Settings & Keybindings...").clicked() {
-                    close_now = true;
-                    editor.settings_open = true;
-                }
-
-                ui.separator();
-                if ui.button("Quit MCEdit").clicked() {
-                    close_now = true;
-                    if editor.world.as_ref().is_some_and(|w| w.has_unsaved_changes()) {
-                        editor.confirm_quit_open = true;
-                    } else {
-                        editor.should_exit = true;
-                    }
-                }
-            });
-        });
-    editor.file_menu_open = open && !close_now;
-}
-
-fn draw_analysis_modal(ctx: &egui::Context, editor: &mut EditorState) {
-    let Some(modal) = editor.analysis_modal.take() else {
-        return;
-    };
-    let mut keep = true;
-    egui::Window::new("Selection Analysis")
-        .open(&mut keep)
-        .default_width(480.0)
-        .default_height(420.0)
-        .show(ctx, |ui| {
-            let sz = modal.box_.size();
-            ui.label(format!(
-                "Region: {}x{}x{} ({} blocks)",
-                sz.x, sz.y, sz.z, modal.result.total_blocks
-            ));
-            if ui.button("Export CSV...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CSV", &["csv"])
-                    .set_file_name("analysis.csv")
-                    .save_file()
-            {
-                let reg = editor.registry.read();
-                let _ = std::fs::write(path, modal.result.to_csv(&reg));
-            }
-            ui.separator();
-            let reg = editor.registry.read();
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                egui::Grid::new("analysis_grid").striped(true).show(ui, |ui| {
-                    ui.strong("Type");
-                    ui.strong("Name");
-                    ui.strong("Count");
-                    ui.end_row();
-                    for &(id, cnt) in &modal.result.block_counts {
-                        ui.label("Block");
-                        ui.label(format!(
-                            "{} ({})",
-                            reg.get_meta(id).display_name,
-                            reg.get_state(id)
-                        ));
-                        ui.label(cnt.to_string());
-                        ui.end_row();
-                    }
-                    for (name, cnt) in &modal.result.entity_counts {
-                        ui.label("Entity");
-                        ui.label(name);
-                        ui.label(cnt.to_string());
-                        ui.end_row();
-                    }
-                    for (name, cnt) in &modal.result.block_entity_counts {
-                        ui.label("BlockEntity");
-                        ui.label(name);
-                        ui.label(cnt.to_string());
-                        ui.end_row();
-                    }
-                });
-            });
-        });
-    if keep {
-        editor.analysis_modal = Some(modal);
-    }
-}
-
-fn draw_job_modal(ctx: &egui::Context, editor: &mut EditorState) {
-    let Some(active) = &editor.jobs.active else {
-        return;
-    };
-    egui::Window::new(&active.progress.title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            let msg = active.progress.message.lock().clone();
-            ui.label(msg);
-            if let Some(frac) = active.progress.fraction() {
-                ui.add(egui::ProgressBar::new(frac).show_percentage());
-            } else {
-                ui.spinner();
-            }
-            if ui.button("Cancel").clicked() {
-                active.progress.cancel();
-            }
-        });
-}
-
-fn draw_quit_modal(ctx: &egui::Context, editor: &mut EditorState) {
-    if !editor.confirm_quit_open {
-        return;
-    }
-    egui::Window::new("Unsaved Changes")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label("You have unsaved edits. Save before quitting?");
-            ui.horizontal(|ui| {
-                if ui.button("Save and Quit").clicked() {
-                    editor.confirm_quit_open = false;
-                    if let Some(w) = &mut editor.world {
-                        let _ = w.save_all();
-                    }
-                    editor.should_exit = true;
-                }
-                if ui.button("Quit Without Saving").clicked() {
-                    editor.confirm_quit_open = false;
-                    editor.should_exit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    editor.confirm_quit_open = false;
-                }
-            });
-        });
-}
-
-fn draw_invalid_world_modal(
-    ctx: &egui::Context,
-    editor: &mut EditorState,
-    renderer: &mut WorldRenderer,
-) {
-    let Some(prompt) = editor.invalid_world_prompt.take() else {
-        return;
-    };
-    let mut keep = true;
-    let mut close_now = false;
-    let mut open_in_browser = false;
-    egui::Window::new("Invalid World")
-        .open(&mut keep)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(&prompt.error);
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(prompt.attempted_path.display().to_string())
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-            ui.add_space(8.0);
-            ui.label("Open this folder in Browse Worlds instead?");
-            if editor
-                .world
-                .as_ref()
-                .is_some_and(|w| w.has_unsaved_changes())
-            {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Warning: Your currently open world has unsaved changes.",
-                    )
-                    .small()
-                    .color(egui::Color32::from_rgb(240, 190, 90)),
-                );
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Open in Browse Worlds").clicked() {
-                    open_in_browser = true;
-                    close_now = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    close_now = true;
-                }
-            });
-        });
-
-    if open_in_browser {
-        editor.open_folder_in_browser(prompt.browse_dir, renderer);
-    } else if keep && !close_now {
-        editor.invalid_world_prompt = Some(prompt);
-    }
-}
-
-fn matches_keybind(binding: &str, code: KeyCode, mods: ModifiersState) -> bool {
-    let mut want_ctrl = false;
-    let mut want_shift = false;
-    let mut want_alt = false;
-    let mut key_part = "";
-    for token in binding.split('+') {
-        let t = token.trim();
-        if t.eq_ignore_ascii_case("ctrl")
-            || t.eq_ignore_ascii_case("control")
-            || t.eq_ignore_ascii_case("cmd")
-            || t.eq_ignore_ascii_case("super")
-        {
-            want_ctrl = true;
-        } else if t.eq_ignore_ascii_case("shift") {
-            want_shift = true;
-        } else if t.eq_ignore_ascii_case("alt") || t.eq_ignore_ascii_case("option") {
-            want_alt = true;
-        } else {
-            key_part = t;
-        }
-    }
-    let has_ctrl = mods.control_key() || mods.super_key();
-    if has_ctrl != want_ctrl || mods.shift_key() != want_shift || mods.alt_key() != want_alt {
-        return false;
-    }
-    let Some(expected) = parse_keycode(key_part) else {
-        return false;
-    };
-    code == expected
-}
-
-fn action_binding(config: &AppConfig, action: KeyAction) -> &str {
-    config
-        .keybinds
-        .get(&action)
-        .map(|s| s.as_str())
-        .unwrap_or_else(|| action.default_binding())
-}
-
-fn action_matches(
-    config: &AppConfig,
-    action: KeyAction,
-    code: KeyCode,
-    mods: ModifiersState,
-) -> bool {
-    let bind = action_binding(config, action);
-    !bind.trim().is_empty() && matches_keybind(bind, code, mods)
-}
-
-fn is_action_held(config: &AppConfig, held: &HashSet<KeyCode>, action: KeyAction) -> bool {
-    let bind = action_binding(config, action);
-    let Some(code) = parse_keycode(bind.trim()) else {
-        return false;
-    };
-    held.contains(&code)
-}
-
-fn is_modifier_key(code: KeyCode) -> bool {
-    matches!(
-        code,
-        KeyCode::ShiftLeft
-            | KeyCode::ShiftRight
-            | KeyCode::ControlLeft
-            | KeyCode::ControlRight
-            | KeyCode::AltLeft
-            | KeyCode::AltRight
-            | KeyCode::SuperLeft
-            | KeyCode::SuperRight
-    )
-}
-
-fn format_captured_keybind(
-    action: KeyAction,
-    code: KeyCode,
-    mods: ModifiersState,
-) -> Option<String> {
-    let key_name = keycode_to_name(code)?;
-    if action.is_single_key() {
-        return Some(key_name.to_string());
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    if mods.control_key() || mods.super_key() {
-        parts.push("Ctrl");
-    }
-    if mods.shift_key() {
-        parts.push("Shift");
-    }
-    if mods.alt_key() {
-        parts.push("Alt");
-    }
-    parts.push(key_name);
-    Some(parts.join("+"))
-}
-
-fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
-    match code {
-        KeyCode::KeyA => Some("A"),
-        KeyCode::KeyB => Some("B"),
-        KeyCode::KeyC => Some("C"),
-        KeyCode::KeyD => Some("D"),
-        KeyCode::KeyE => Some("E"),
-        KeyCode::KeyF => Some("F"),
-        KeyCode::KeyG => Some("G"),
-        KeyCode::KeyH => Some("H"),
-        KeyCode::KeyI => Some("I"),
-        KeyCode::KeyJ => Some("J"),
-        KeyCode::KeyK => Some("K"),
-        KeyCode::KeyL => Some("L"),
-        KeyCode::KeyM => Some("M"),
-        KeyCode::KeyN => Some("N"),
-        KeyCode::KeyO => Some("O"),
-        KeyCode::KeyP => Some("P"),
-        KeyCode::KeyQ => Some("Q"),
-        KeyCode::KeyR => Some("R"),
-        KeyCode::KeyS => Some("S"),
-        KeyCode::KeyT => Some("T"),
-        KeyCode::KeyU => Some("U"),
-        KeyCode::KeyV => Some("V"),
-        KeyCode::KeyW => Some("W"),
-        KeyCode::KeyX => Some("X"),
-        KeyCode::KeyY => Some("Y"),
-        KeyCode::KeyZ => Some("Z"),
-        KeyCode::Digit0 => Some("0"),
-        KeyCode::Digit1 => Some("1"),
-        KeyCode::Digit2 => Some("2"),
-        KeyCode::Digit3 => Some("3"),
-        KeyCode::Digit4 => Some("4"),
-        KeyCode::Digit5 => Some("5"),
-        KeyCode::Digit6 => Some("6"),
-        KeyCode::Digit7 => Some("7"),
-        KeyCode::Digit8 => Some("8"),
-        KeyCode::Digit9 => Some("9"),
-        KeyCode::F1 => Some("F1"),
-        KeyCode::F2 => Some("F2"),
-        KeyCode::F3 => Some("F3"),
-        KeyCode::F4 => Some("F4"),
-        KeyCode::F5 => Some("F5"),
-        KeyCode::F6 => Some("F6"),
-        KeyCode::F7 => Some("F7"),
-        KeyCode::F8 => Some("F8"),
-        KeyCode::F9 => Some("F9"),
-        KeyCode::F10 => Some("F10"),
-        KeyCode::F11 => Some("F11"),
-        KeyCode::F12 => Some("F12"),
-        KeyCode::Space => Some("Space"),
-        KeyCode::Tab => Some("Tab"),
-        KeyCode::Enter => Some("Enter"),
-        KeyCode::Delete => Some("Delete"),
-        KeyCode::Backspace => Some("Backspace"),
-        KeyCode::Insert => Some("Insert"),
-        KeyCode::Home => Some("Home"),
-        KeyCode::End => Some("End"),
-        KeyCode::PageUp => Some("PageUp"),
-        KeyCode::PageDown => Some("PageDown"),
-        KeyCode::ArrowLeft => Some("Left"),
-        KeyCode::ArrowRight => Some("Right"),
-        KeyCode::ArrowUp => Some("Up"),
-        KeyCode::ArrowDown => Some("Down"),
-        KeyCode::Comma => Some(","),
-        KeyCode::Period => Some("."),
-        KeyCode::Slash => Some("/"),
-        KeyCode::Backslash => Some("\\"),
-        KeyCode::Semicolon => Some(";"),
-        KeyCode::Quote => Some("'"),
-        KeyCode::Backquote => Some("`"),
-        KeyCode::BracketLeft => Some("["),
-        KeyCode::BracketRight => Some("]"),
-        KeyCode::Minus => Some("-"),
-        KeyCode::Equal => Some("="),
-        KeyCode::ShiftLeft => Some("LShift"),
-        KeyCode::ShiftRight => Some("RShift"),
-        KeyCode::ControlLeft => Some("LControl"),
-        KeyCode::ControlRight => Some("RControl"),
-        KeyCode::AltLeft => Some("LAlt"),
-        KeyCode::AltRight => Some("RAlt"),
-        _ => None,
-    }
-}
-
-fn parse_keycode(s: &str) -> Option<KeyCode> {
-    match s.to_ascii_uppercase().as_str() {
-        "A" => Some(KeyCode::KeyA),
-        "B" => Some(KeyCode::KeyB),
-        "C" => Some(KeyCode::KeyC),
-        "D" => Some(KeyCode::KeyD),
-        "E" => Some(KeyCode::KeyE),
-        "F" => Some(KeyCode::KeyF),
-        "G" => Some(KeyCode::KeyG),
-        "H" => Some(KeyCode::KeyH),
-        "I" => Some(KeyCode::KeyI),
-        "J" => Some(KeyCode::KeyJ),
-        "K" => Some(KeyCode::KeyK),
-        "L" => Some(KeyCode::KeyL),
-        "M" => Some(KeyCode::KeyM),
-        "N" => Some(KeyCode::KeyN),
-        "O" => Some(KeyCode::KeyO),
-        "P" => Some(KeyCode::KeyP),
-        "Q" => Some(KeyCode::KeyQ),
-        "R" => Some(KeyCode::KeyR),
-        "S" => Some(KeyCode::KeyS),
-        "T" => Some(KeyCode::KeyT),
-        "U" => Some(KeyCode::KeyU),
-        "V" => Some(KeyCode::KeyV),
-        "W" => Some(KeyCode::KeyW),
-        "X" => Some(KeyCode::KeyX),
-        "Y" => Some(KeyCode::KeyY),
-        "Z" => Some(KeyCode::KeyZ),
-        "F1" => Some(KeyCode::F1),
-        "F2" => Some(KeyCode::F2),
-        "F3" => Some(KeyCode::F3),
-        "F4" => Some(KeyCode::F4),
-        "F5" => Some(KeyCode::F5),
-        "F6" => Some(KeyCode::F6),
-        "F7" => Some(KeyCode::F7),
-        "F8" => Some(KeyCode::F8),
-        "F9" => Some(KeyCode::F9),
-        "F10" => Some(KeyCode::F10),
-        "F11" => Some(KeyCode::F11),
-        "F12" => Some(KeyCode::F12),
-        "SPACE" => Some(KeyCode::Space),
-        "TAB" => Some(KeyCode::Tab),
-        "ENTER" | "RETURN" => Some(KeyCode::Enter),
-        "DELETE" | "DEL" => Some(KeyCode::Delete),
-        "BACKSPACE" => Some(KeyCode::Backspace),
-        "INSERT" => Some(KeyCode::Insert),
-        "HOME" => Some(KeyCode::Home),
-        "END" => Some(KeyCode::End),
-        "," | "COMMA" => Some(KeyCode::Comma),
-        "." | "PERIOD" => Some(KeyCode::Period),
-        "/" | "SLASH" => Some(KeyCode::Slash),
-        "\\" | "BACKSLASH" => Some(KeyCode::Backslash),
-        ";" | "SEMICOLON" => Some(KeyCode::Semicolon),
-        "'" | "QUOTE" => Some(KeyCode::Quote),
-        "`" | "BACKQUOTE" => Some(KeyCode::Backquote),
-        "[" | "BRACKETLEFT" => Some(KeyCode::BracketLeft),
-        "]" | "BRACKETRIGHT" => Some(KeyCode::BracketRight),
-        "-" | "MINUS" => Some(KeyCode::Minus),
-        "=" | "EQUAL" => Some(KeyCode::Equal),
-        "PAGEUP" | "PGUP" => Some(KeyCode::PageUp),
-        "PAGEDOWN" | "PGDN" => Some(KeyCode::PageDown),
-        "LEFT" | "ARROWLEFT" => Some(KeyCode::ArrowLeft),
-        "RIGHT" | "ARROWRIGHT" => Some(KeyCode::ArrowRight),
-        "UP" | "ARROWUP" => Some(KeyCode::ArrowUp),
-        "DOWN" | "ARROWDOWN" => Some(KeyCode::ArrowDown),
-        "LSHIFT" | "SHIFTLEFT" => Some(KeyCode::ShiftLeft),
-        "RSHIFT" | "SHIFTRIGHT" => Some(KeyCode::ShiftRight),
-        "LCONTROL" | "LCTRL" | "CONTROLLEFT" => Some(KeyCode::ControlLeft),
-        "RCONTROL" | "RCTRL" | "CONTROLRIGHT" => Some(KeyCode::ControlRight),
-        "LALT" | "ALTLEFT" => Some(KeyCode::AltLeft),
-        "RALT" | "ALTRIGHT" => Some(KeyCode::AltRight),
-        "0" => Some(KeyCode::Digit0),
-        "1" => Some(KeyCode::Digit1),
-        "2" => Some(KeyCode::Digit2),
-        "3" => Some(KeyCode::Digit3),
-        "4" => Some(KeyCode::Digit4),
-        "5" => Some(KeyCode::Digit5),
-        "6" => Some(KeyCode::Digit6),
-        "7" => Some(KeyCode::Digit7),
-        "8" => Some(KeyCode::Digit8),
-        "9" => Some(KeyCode::Digit9),
-        _ => None,
-    }
-}
-
 fn load_window_icon() -> Option<winit::window::Icon> {
     const ICON_PNG: &[u8] = include_bytes!("../../../assets/mcedit_icon.png");
     let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
-}
-
-#[allow(dead_code)]
-fn _anchor(_: IVec3) {}
-
-#[cfg(test)]
-mod keybind_tests {
-    use super::*;
-
-    #[test]
-    fn keybind_capture_and_matching_roundtrip() {
-        // Movement single key ignores modifiers
-        let mv = format_captured_keybind(
-            KeyAction::MoveForward,
-            KeyCode::KeyI,
-            ModifiersState::SHIFT,
-        )
-        .unwrap();
-        assert_eq!(mv, "I");
-        assert_eq!(parse_keycode(&mv), Some(KeyCode::KeyI));
-
-        // Shortcut combo preserves Ctrl + Shift + key and matches back cleanly
-        let combo = format_captured_keybind(
-            KeyAction::Save,
-            KeyCode::KeyS,
-            ModifiersState::CONTROL | ModifiersState::SHIFT,
-        )
-        .unwrap();
-        assert_eq!(combo, "Ctrl+Shift+S");
-        assert!(matches_keybind(
-            &combo,
-            KeyCode::KeyS,
-            ModifiersState::CONTROL | ModifiersState::SHIFT
-        ));
-        assert!(!matches_keybind(&combo, KeyCode::KeyS, ModifiersState::CONTROL));
-
-        // Every default KeyAction binding parses cleanly
-        for act in KeyAction::ALL {
-            let b = act.default_binding();
-            if act.is_single_key() {
-                assert!(parse_keycode(b).is_some(), "default {b} for {act:?} must parse");
-            } else {
-                let last = b.split('+').next_back().unwrap();
-                assert!(parse_keycode(last).is_some(), "default {b} for {act:?} must parse");
-            }
-        }
-    }
 }

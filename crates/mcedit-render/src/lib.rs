@@ -1,7 +1,9 @@
 pub mod atlas;
+mod backdrop_blur;
 pub mod camera;
 pub mod compare_mesher;
 pub mod frustum;
+mod gpu_mesh;
 pub mod mesher;
 pub mod overlay;
 pub mod pipeline;
@@ -20,19 +22,19 @@ pub use compare_mesher::{
 pub use frustum::Frustum;
 pub use mesher::{
     ChunkNeighborSnapshot, LodTileOccupancy, MeshBucket, MeshOptions, PackedCubeQuad,
-    SectionMeshData, TerrainVertex, build_chunk_snapshots, mesh_chunk_full, mesh_chunk_overhead,
-    mesh_lod_overhead_tile, mesh_lod_voxel_tile, mesh_section, mesh_volume_preview,
+    SectionMeshData, TerrainVertex, mesh_chunk_full, mesh_lod_overhead_tile, mesh_lod_voxel_tile,
+    mesh_section, mesh_volume_preview,
 };
 pub use overlay::{OverlayMeshBuilder, OverlayVertex};
-pub use pipeline::{LodRegionKey, SectionMeshKey, WorldRenderer};
+pub use pipeline::{LodRegionKey, WorldRenderer};
 pub use raycaster::{
     LodRaycastIndex, RaycastHit, raycast_or_air, raycast_world, raycast_world_with_lod,
 };
 pub use sign_text::{
     SIGN_FONT_ATLAS_H, SIGN_FONT_ATLAS_W, SignPlacement, StyledSpan, TextStyle,
     build_sign_font_atlas_rgba, java_color_code, java_named_or_hex_color, obfuscated_ascii_for,
-    parse_section_codes, push_sign_text_quads, sign_font_glyph_uv_exact, sign_font_solid_uv,
-    spans_has_obfuscated, spans_plain_text,
+    parse_section_codes, pos_obfuscate_salt, push_sign_text_quads, resolve_font_ascii,
+    sign_font_glyph_uv_exact, sign_font_solid_uv, spans_has_obfuscated, spans_plain_text,
 };
 
 #[cfg(test)]
@@ -160,7 +162,7 @@ mod tests {
         chunk.set_block(8, 120, 8, red_glass);
 
         let vox = LodChunkVoxels::from_chunk(&chunk, 2, &reg);
-        let (mesh, occ) = mesh_lod_voxel_tile(0, 0, &[vox], 2, &palette, 0);
+        let (mesh, occ) = mesh_lod_voxel_tile(0, 0, &[vox], 2, &palette, 0, &reg);
 
         // 1. Bottom stone at Y=0 must have exposed Face::Down vertices at y == 0.0
         assert!(
@@ -211,7 +213,7 @@ mod tests {
         }
 
         let vox = LodChunkVoxels::from_chunk(&chunk, 4, &reg);
-        let (mesh, _) = mesh_lod_voxel_tile(0, 0, &[vox], 4, &palette, 0);
+        let (mesh, _) = mesh_lod_voxel_tile(0, 0, &[vox], 4, &palette, 0, &reg);
 
         assert!(
             !mesh.translucent.is_empty(),
@@ -258,25 +260,25 @@ mod tests {
 
     #[test]
     fn static_chunk_grid_four_states() {
-        // 4 chunks in a row:
-        // (0, 0): no region, no chunk     -> Empty square (no tri fill, no cross)
-        // (1, 0): region exists, no chunk -> X cross (4 line verts, no tri fill)
-        // (2, 0): chunk exists & loaded   -> Gray fill (6 tri verts, no red border)
-        // (3, 0): chunk exists unloaded   -> Red fill (6 tri verts) + red border (8 line verts)
-        let grid = OverlayMeshBuilder::build_static_chunk_grid(
-            0,
-            3,
+        // 4 chunks in a row across region boundary (-1,0) -> (0,0):
+        // (-1, 0): no region              -> Empty square (no tri fill, no cross)
+        // ( 0, 0): region (0,0), no chunk -> X cross (4 line verts, no tri fill)
+        // ( 1, 0): chunk exists & loaded  -> Gray fill (6 tri verts, no red border)
+        // ( 2, 0): chunk exists unloaded  -> Red fill (6 tri verts) + red border (8 line verts)
+        let grid = OverlayMeshBuilder::build_universal_chunk_grid(
+            -1,
+            2,
             0,
             0,
             -0.05,
+            &[(0, 0)],
             |cp| cp.cx() >= 1,
-            |cp| cp.cx() >= 2,
-            |cp| cp.cx() == 2,
+            |cp| cp.cx() == 1,
         );
         // Gray quad (6 verts) + Red quad (6 verts) = 12 triangle verts
         assert_eq!(grid.tri_verts.len(), 12);
         // Shared grid lines: 5 vertical + 2 horizontal = 7 lines = 14 verts
-        // + 1 cross (4 verts) + 1 red border (8 verts) = 26 line verts
+        // + 1 cross at (0,0) (4 verts) + 1 red border at (2,0) (8 verts) = 26 line verts
         assert_eq!(grid.line_verts.len(), 26);
 
         // Universal grid spanning -2048..=2048 chunks with 1 region (0, 0)
@@ -296,6 +298,37 @@ mod tests {
         // Universal lines cover (-2048..=2049) * 2 axes = 4098 * 2 * 2 = 16392 verts
         // + 1023 missing chunk crosses in region (0,0) * 4 verts = 4092 verts
         assert_eq!(univ.line_verts.len(), 16392 + 4092);
+    }
+
+    #[test]
+    fn lod_present_mask_handles_single_and_multi_chunk_quads() {
+        let key = LodRegionKey { rx8: 0, rz8: 0, lod: 1 };
+
+        // 1. Single-chunk quad [0..16, 0..16] must ONLY mark chunk (0,0), not neighbor (1,0)/(0,1)!
+        let mut single = SectionMeshData::default();
+        single.opaque.push_quad(
+            crate::mesher::unit_face_corners(Face::Up, [0.0, 63.0, 0.0], [16.0, 64.0, 16.0]),
+            [0.0; 4],
+            [255; 4],
+        );
+        assert_eq!(
+            crate::gpu_mesh::compute_lod_present_mask(key, &single),
+            1u64 << 0,
+            "single-chunk boundary quad must not leak into adjacent chunk bits"
+        );
+
+        // 2. Greedy ocean quad spanning 4 chunks [0..64, 0..16] must mark ALL 4 chunks (0..=3, 0)!
+        let mut wide = SectionMeshData::default();
+        wide.translucent.push_quad(
+            crate::mesher::unit_face_corners(Face::Up, [0.0, 62.0, 0.0], [64.0, 64.0, 16.0]),
+            [0.0; 4],
+            [255; 4],
+        );
+        assert_eq!(
+            crate::gpu_mesh::compute_lod_present_mask(key, &wide),
+            0b1111u64,
+            "multi-chunk greedy quad must mark middle chunks as well as corners"
+        );
     }
 
     #[test]

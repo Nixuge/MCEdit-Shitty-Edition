@@ -1,6 +1,5 @@
 use glam::{IVec2, IVec3, Vec3};
 use std::cmp::Ordering;
-use std::ops::{Add, Sub};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChunkPos(pub IVec2);
@@ -46,63 +45,6 @@ impl ChunkPos {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BlockPos(pub IVec3);
-
-impl BlockPos {
-    pub const fn new(x: i32, y: i32, z: i32) -> Self {
-        Self(IVec3::new(x, y, z))
-    }
-
-    pub const fn chunk_pos(self) -> ChunkPos {
-        ChunkPos::new(self.0.x.div_euclid(16), self.0.z.div_euclid(16))
-    }
-
-    pub const fn section_y(self) -> i32 {
-        self.0.y.div_euclid(16)
-    }
-
-    pub const fn local_in_chunk(self) -> (usize, i32, usize) {
-        (
-            self.0.x.rem_euclid(16) as usize,
-            self.0.y,
-            self.0.z.rem_euclid(16) as usize,
-        )
-    }
-
-    pub const fn local_in_section(self) -> (usize, usize, usize) {
-        (
-            self.0.x.rem_euclid(16) as usize,
-            self.0.y.rem_euclid(16) as usize,
-            self.0.z.rem_euclid(16) as usize,
-        )
-    }
-
-    pub fn offset(self, face: Face) -> Self {
-        Self(self.0 + face.normal())
-    }
-}
-
-impl From<IVec3> for BlockPos {
-    fn from(v: IVec3) -> Self {
-        Self(v)
-    }
-}
-
-impl Add<IVec3> for BlockPos {
-    type Output = Self;
-    fn add(self, rhs: IVec3) -> Self {
-        Self(self.0 + rhs)
-    }
-}
-
-impl Sub<IVec3> for BlockPos {
-    type Output = Self;
-    fn sub(self, rhs: IVec3) -> Self {
-        Self(self.0 - rhs)
-    }
-}
-
 /// Face directions matching legacy `pymclevel/faces.py` index ordering (0..6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -133,17 +75,6 @@ impl Face {
             Face::Down => IVec3::new(0, -1, 0),
             Face::South => IVec3::new(0, 0, 1),
             Face::North => IVec3::new(0, 0, -1),
-        }
-    }
-
-    pub const fn normal_f32(self) -> Vec3 {
-        match self {
-            Face::East => Vec3::X,
-            Face::West => Vec3::NEG_X,
-            Face::Up => Vec3::Y,
-            Face::Down => Vec3::NEG_Y,
-            Face::South => Vec3::Z,
-            Face::North => Vec3::NEG_Z,
         }
     }
 
@@ -248,13 +179,6 @@ impl BoundingBox {
             && pos.z < self.max.z
     }
 
-    pub fn intersect(self, other: Self) -> Option<Self> {
-        let min = self.min.max(other.min);
-        let max = self.max.min(other.max);
-        let b = Self { min, max };
-        if b.is_empty() { None } else { Some(b) }
-    }
-
     pub fn union(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
@@ -276,19 +200,6 @@ impl BoundingBox {
         }
     }
 
-    pub fn nudge_face(self, face: Face, delta: i32) -> Self {
-        let mut out = self;
-        match face {
-            Face::East => out.max.x = (out.max.x + delta).max(out.min.x + 1),
-            Face::West => out.min.x = (out.min.x + delta).min(out.max.x - 1),
-            Face::Up => out.max.y = (out.max.y + delta).max(out.min.y + 1),
-            Face::Down => out.min.y = (out.min.y + delta).min(out.max.y - 1),
-            Face::South => out.max.z = (out.max.z + delta).max(out.min.z + 1),
-            Face::North => out.min.z = (out.min.z + delta).min(out.max.z - 1),
-        }
-        out
-    }
-
     pub fn chunk_bounds(self) -> (ChunkPos, ChunkPos) {
         if self.is_empty() {
             return (ChunkPos::new(0, 0), ChunkPos::new(-1, -1));
@@ -305,71 +216,6 @@ impl BoundingBox {
         let (min_c, max_c) = self.chunk_bounds();
         (min_c.cx()..=max_c.cx())
             .flat_map(move |cx| (min_c.cz()..=max_c.cz()).map(move |cz| ChunkPos::new(cx, cz)))
-    }
-
-    pub fn chunk_box(pos: ChunkPos, min_y: i32, max_y: i32) -> Self {
-        let o = pos.world_origin();
-        Self {
-            min: IVec3::new(o.x, min_y, o.z),
-            max: IVec3::new(o.x + 16, max_y, o.z + 16),
-        }
-    }
-
-    /// Ray-AABB slab intersection returning `(distance, hit_face)` for the nearest entry or exit face.
-    pub fn ray_face_hit(self, origin: Vec3, dir: Vec3) -> Option<(f32, Face)> {
-        let bmin = self.min.as_vec3();
-        let bmax = self.max.as_vec3();
-
-        let mut tmin = f32::NEG_INFINITY;
-        let mut tmax = f32::INFINITY;
-        let mut hit_face_min = Face::West;
-        let mut hit_face_max = Face::East;
-
-        for axis in 0..3 {
-            let o = origin[axis];
-            let d = dir[axis];
-            let min_v = bmin[axis];
-            let max_v = bmax[axis];
-
-            if d.abs() < 1e-8 {
-                if o < min_v || o > max_v {
-                    return None;
-                }
-            } else {
-                let inv_d = 1.0 / d;
-                let mut t1 = (min_v - o) * inv_d;
-                let mut t2 = (max_v - o) * inv_d;
-                let (mut f1, mut f2) = match axis {
-                    0 => (Face::West, Face::East),
-                    1 => (Face::Down, Face::Up),
-                    _ => (Face::North, Face::South),
-                };
-                if t1 > t2 {
-                    std::mem::swap(&mut t1, &mut t2);
-                    std::mem::swap(&mut f1, &mut f2);
-                }
-                if t1 > tmin {
-                    tmin = t1;
-                    hit_face_min = f1;
-                }
-                if t2 < tmax {
-                    tmax = t2;
-                    hit_face_max = f2;
-                }
-                if tmin > tmax {
-                    return None;
-                }
-            }
-        }
-
-        if tmax < 0.0 {
-            return None;
-        }
-        if tmin >= 0.0 {
-            Some((tmin, hit_face_min))
-        } else {
-            Some((tmax, hit_face_max))
-        }
     }
 
     /// Port of MCEdit-Unified's `EditorTool.boxFaceUnderCursor`:

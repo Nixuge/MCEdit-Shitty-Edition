@@ -1,5 +1,47 @@
+use crate::ui::block_picker::{BlockPickerModal, BlockPickerTarget};
 use egui::Ui;
+use mcedit_core::BlockState;
 use mcedit_plugins::{ParamDef, ParamKind, ParamMap, ParamValue};
+
+/// Builds a `BlockPickerModal` pre-populated with the current value and wildcard setting
+/// of parameter `pick_key` in a brush or filter parameter form.
+pub fn block_picker_for_param(
+    defs: &[ParamDef],
+    params: &ParamMap,
+    pick_key: &str,
+    target: BlockPickerTarget,
+) -> BlockPickerModal {
+    let (state, wildcard) = match params.get(pick_key) {
+        Some(ParamValue::Block {
+            state,
+            match_base_only,
+        }) => (state.clone(), *match_base_only),
+        _ => (BlockState::new("minecraft:stone"), false),
+    };
+    let allow_wild = defs.iter().any(|d| {
+        d.key == pick_key
+            && matches!(
+                d.kind,
+                ParamKind::Block {
+                    allow_wildcard: true,
+                    ..
+                }
+            )
+    });
+    BlockPickerModal::new(target, state, allow_wild, wildcard)
+}
+
+#[inline]
+fn ensure_param<'a>(
+    params: &'a mut ParamMap,
+    key: &str,
+    make_default: impl FnOnce() -> ParamValue,
+) -> &'a mut ParamValue {
+    if !params.contains_key(key) {
+        params.insert(key.to_string(), make_default());
+    }
+    params.get_mut(key).expect("just inserted")
+}
 
 /// Draws an automatic `egui` parameter form and returns `Some(key)` if a Block Picker button was clicked.
 pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) -> Option<String> {
@@ -11,14 +53,14 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                 ui.label(text);
             }
             ParamKind::Bool { default } => {
-                let val = match params
-                    .entry(def.key.clone())
-                    .or_insert(ParamValue::Bool(*default))
-                {
+                let entry = ensure_param(params, &def.key, || ParamValue::Bool(*default));
+                let val = match entry {
                     ParamValue::Bool(b) => b,
                     other => {
                         *other = ParamValue::Bool(*default);
-                        let ParamValue::Bool(b) = other else { unreachable!() };
+                        let ParamValue::Bool(b) = other else {
+                            unreachable!()
+                        };
                         b
                     }
                 };
@@ -30,14 +72,14 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                 max,
                 step,
             } => {
-                let val = match params
-                    .entry(def.key.clone())
-                    .or_insert(ParamValue::Int(*default))
-                {
+                let entry = ensure_param(params, &def.key, || ParamValue::Int(*default));
+                let val = match entry {
                     ParamValue::Int(i) => i,
                     other => {
                         *other = ParamValue::Int(*default);
-                        let ParamValue::Int(i) = other else { unreachable!() };
+                        let ParamValue::Int(i) = other else {
+                            unreachable!()
+                        };
                         i
                     }
                 };
@@ -56,14 +98,14 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                 max,
                 step,
             } => {
-                let val = match params
-                    .entry(def.key.clone())
-                    .or_insert(ParamValue::Float(*default))
-                {
+                let entry = ensure_param(params, &def.key, || ParamValue::Float(*default));
+                let val = match entry {
                     ParamValue::Float(f) => f,
                     other => {
                         *other = ParamValue::Float(*default);
-                        let ParamValue::Float(f) = other else { unreachable!() };
+                        let ParamValue::Float(f) = other else {
+                            unreachable!()
+                        };
                         f
                     }
                 };
@@ -73,14 +115,15 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                 });
             }
             ParamKind::String { default } => {
-                let val = match params
-                    .entry(def.key.clone())
-                    .or_insert_with(|| ParamValue::String(default.clone()))
-                {
+                let entry =
+                    ensure_param(params, &def.key, || ParamValue::String(default.clone()));
+                let val = match entry {
                     ParamValue::String(s) => s,
                     other => {
                         *other = ParamValue::String(default.clone());
-                        let ParamValue::String(s) = other else { unreachable!() };
+                        let ParamValue::String(s) = other else {
+                            unreachable!()
+                        };
                         s
                     }
                 };
@@ -93,19 +136,21 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                 options,
                 default_idx,
             } => {
-                let default_id = options
-                    .get(*default_idx)
-                    .or_else(|| options.first())
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or_default();
-                let val = match params
-                    .entry(def.key.clone())
-                    .or_insert_with(|| ParamValue::Choice(default_id.clone()))
-                {
+                let default_id = || {
+                    options
+                        .get(*default_idx)
+                        .or_else(|| options.first())
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default()
+                };
+                let entry = ensure_param(params, &def.key, || ParamValue::Choice(default_id()));
+                let val = match entry {
                     ParamValue::Choice(s) => s,
                     other => {
-                        *other = ParamValue::Choice(default_id);
-                        let ParamValue::Choice(s) = other else { unreachable!() };
+                        *other = ParamValue::Choice(default_id());
+                        let ParamValue::Choice(s) = other else {
+                            unreachable!()
+                        };
                         s
                     }
                 };
@@ -118,27 +163,35 @@ pub fn draw_param_form(ui: &mut Ui, defs: &[ParamDef], params: &mut ParamMap) ->
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         for (id, lbl) in options {
-                            ui.selectable_value(val, id.clone(), lbl);
+                            if ui.selectable_label(val == id, lbl).clicked() {
+                                val.clone_from(id);
+                            }
                         }
                     });
             }
             ParamKind::Block { default, .. } => {
-                let (state, wildcard) = match params
-                    .entry(def.key.clone())
-                    .or_insert_with(|| ParamValue::Block {
-                        state: default.clone(),
-                        match_base_only: false,
-                    }) {
+                let entry = ensure_param(params, &def.key, || ParamValue::Block {
+                    state: default.clone(),
+                    match_base_only: false,
+                });
+                let (state, wildcard) = match entry {
                     ParamValue::Block {
                         state,
                         match_base_only,
-                    } => (state.clone(), *match_base_only),
+                    } => (&*state, *match_base_only),
                     other => {
                         *other = ParamValue::Block {
                             state: default.clone(),
                             match_base_only: false,
                         };
-                        (default.clone(), false)
+                        let ParamValue::Block {
+                            state,
+                            match_base_only,
+                        } = other
+                        else {
+                            unreachable!()
+                        };
+                        (&*state, *match_base_only)
                     }
                 };
                 ui.horizontal(|ui| {

@@ -1,36 +1,46 @@
+use crate::config::KeyAction;
 use crate::editor::EditorState;
-#[cfg(not(target_os = "macos"))]
-use crate::ui::create_world::CreateWorldDraft;
-#[cfg(not(target_os = "macos"))]
-use crate::ui::world_info::WorldInfoDraft;
+use crate::ui::native_menu::MenuCommand;
 use egui::Ui;
 use mcedit_render::{ViewMode, WorldRenderer};
 
-pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer) {
+pub fn draw(
+    ui: &mut Ui,
+    editor: &mut EditorState,
+    renderer: &mut WorldRenderer,
+) -> Option<MenuCommand> {
+    #[allow(unused_mut)]
+    let mut cmd: Option<MenuCommand> = None;
+
     egui::Panel::top("top_menu_bar").show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             // On macOS, File / Edit / View navigation lives in the native NSMenu bar.
             #[cfg(not(target_os = "macos"))]
             {
-                draw_in_window_menus(ui, editor, renderer);
+                if let Some(c) = draw_in_window_menus(ui, editor, renderer) {
+                    cmd = Some(c);
+                }
                 ui.separator();
             }
 
             // Dimension switcher & View mode quick toggle
+            let mut next_dim_change = None;
             if let Some(w) = &editor.world {
-                let dims = w.dimensions.clone();
                 let cur_dim = w.active_dim;
                 let mut next_dim = cur_dim;
                 egui::ComboBox::from_id_salt("dim_select")
                     .selected_text(cur_dim.display_name())
                     .show_ui(ui, |ui| {
-                        for d in dims {
+                        for &d in &w.dimensions {
                             ui.selectable_value(&mut next_dim, d, d.display_name());
                         }
                     });
                 if next_dim != cur_dim {
-                    editor.switch_dimension(next_dim, renderer);
+                    next_dim_change = Some(next_dim);
                 }
+            }
+            if let Some(next_dim) = next_dim_change {
+                editor.switch_dimension(next_dim, renderer);
             }
 
             let mode_label = match editor.camera.mode {
@@ -47,23 +57,18 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
             ui.separator();
 
             ui.horizontal(|ui| {
+                let mut cfg_changed = false;
                 ui.label("Render Dist:")
                     .on_hover_text("Max render distance in chunks (2..=1024)");
-                if ui
+                cfg_changed |= ui
                     .add(egui::DragValue::new(&mut editor.config.view_distance).range(2..=1024))
-                    .changed()
-                {
-                    editor.config.save();
-                }
+                    .changed();
 
                 ui.label("LOD Start:")
                     .on_hover_text("Distance in chunks where distant LOD starts (0 = LOD everywhere)");
-                if ui
+                cfg_changed |= ui
                     .add(egui::DragValue::new(&mut editor.config.detail_distance).range(0..=128))
-                    .changed()
-                {
-                    editor.config.save();
-                }
+                    .changed();
 
                 ui.label("Speed:")
                     .on_hover_text("Flight speed in blocks/sec (also adjustable with Scroll or [ / ])");
@@ -77,6 +82,10 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
                     .changed()
                 {
                     editor.camera.base_speed = editor.config.camera_speed;
+                    cfg_changed = true;
+                }
+
+                if cfg_changed {
                     editor.config.save();
                 }
             });
@@ -94,31 +103,26 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
                     w.format.root_path(),
                     editor.folder_world_nav.as_ref(),
                 );
-                let mut hover = w.format.root_path().display().to_string();
-                if editor.folder_world_nav.is_some() {
-                    let prev_key = editor
-                        .config
-                        .keybinds
-                        .get(&crate::config::KeyAction::PrevWorldInFolder)
-                        .map(|s| s.as_str())
-                        .unwrap_or(",");
-                    let next_key = editor
-                        .config
-                        .keybinds
-                        .get(&crate::config::KeyAction::NextWorldInFolder)
-                        .map(|s| s.as_str())
-                        .unwrap_or(".");
-                    hover.push_str(&format!(
-                        "\nSwitch worlds in folder: {prev_key} (prev) / {next_key} (next)"
-                    ));
-                }
+                let root_path = w.format.root_path();
+                let has_folder_nav = editor.folder_world_nav.is_some();
+                let prev_key = editor.config.binding_for(KeyAction::PrevWorldInFolder);
+                let next_key = editor.config.binding_for(KeyAction::NextWorldInFolder);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
-                        .on_hover_text(hover);
+                        .on_hover_ui(|ui| {
+                            ui.label(root_path.display().to_string());
+                            if has_folder_nav {
+                                ui.label(format!(
+                                    "Switch worlds in folder: {prev_key} (prev) / {next_key} (next)"
+                                ));
+                            }
+                        });
                 });
             }
         });
     });
+
+    cmd
 }
 
 fn format_world_title_with_folder(
@@ -149,37 +153,46 @@ fn format_world_title(level_name: &str, root_path: &std::path::Path) -> String {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn draw_in_window_menus(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer) {
+fn menu_label_with_key<'a>(label: &'a str, binding: &str) -> std::borrow::Cow<'a, str> {
+    let b = binding.trim();
+    if b.is_empty() {
+        std::borrow::Cow::Borrowed(label)
+    } else {
+        std::borrow::Cow::Owned(format!("{label} ({b})"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn draw_in_window_menus(
+    ui: &mut Ui,
+    editor: &mut EditorState,
+    renderer: &mut WorldRenderer,
+) -> Option<MenuCommand> {
+    let mut cmd = None;
+    let mut open_recent: Option<std::path::PathBuf> = None;
+
     ui.menu_button("File", |ui| {
         if ui.button("Open World...").clicked() {
             ui.close();
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                editor.open_world(&dir, renderer);
-            }
+            cmd = Some(MenuCommand::OpenWorld);
         }
         if ui.button("Open level.dat...").clicked() {
             ui.close();
-            if let Some(file) = rfd::FileDialog::new()
-                .add_filter("level.dat", &["dat"])
-                .pick_file()
-            {
-                editor.open_world(&file, renderer);
-            }
+            cmd = Some(MenuCommand::OpenLevelDat);
         }
         if ui.button("Create New World...").clicked() {
             ui.close();
-            editor.create_world = Some(CreateWorldDraft::default());
+            cmd = Some(MenuCommand::CreateNewWorld);
         }
 
         ui.menu_button("Recent Worlds", |ui| {
-            let recents = editor.config.recent_worlds.clone();
-            if recents.is_empty() {
+            if editor.config.recent_worlds.is_empty() {
                 ui.label("(None)");
             } else {
-                for p in recents {
+                for p in &editor.config.recent_worlds {
                     if ui.button(p.display().to_string()).clicked() {
                         ui.close();
-                        editor.open_world(&p, renderer);
+                        open_recent = Some(p.clone());
                     }
                 }
             }
@@ -187,209 +200,223 @@ fn draw_in_window_menus(ui: &mut Ui, editor: &mut EditorState, renderer: &mut Wo
 
         ui.separator();
         let has_world = editor.world.is_some();
+        let save_lbl = menu_label_with_key("Save", editor.config.binding_for(KeyAction::Save));
         if ui
             .add_enabled(
                 has_world && !editor.jobs.is_busy(),
-                egui::Button::new("Save (Ctrl+S)"),
+                egui::Button::new(save_lbl.as_ref()),
             )
             .clicked()
         {
             ui.close();
-            editor.save_world_async();
+            cmd = Some(MenuCommand::SaveWorld);
         }
         if ui
             .add_enabled(has_world, egui::Button::new("World Info..."))
             .clicked()
         {
             ui.close();
-            if let Some(w) = &editor.world {
-                editor.world_info = Some(WorldInfoDraft::from_world(w));
-            }
+            cmd = Some(MenuCommand::WorldInfo);
         }
         if ui
             .add_enabled(has_world, egui::Button::new("Close World"))
             .clicked()
         {
             ui.close();
-            editor.close_world(renderer);
+            cmd = Some(MenuCommand::CloseWorld);
         }
         ui.separator();
         if ui.button("Settings & Keybindings...").clicked() {
             ui.close();
-            editor.settings_open = true;
+            cmd = Some(MenuCommand::OpenSettings);
         }
         ui.separator();
         if ui.button("Quit").clicked() {
             ui.close();
-            if editor.world.as_ref().is_some_and(|w| w.has_unsaved_changes()) {
-                editor.confirm_quit_open = true;
-            } else {
-                editor.should_exit = true;
-            }
+            cmd = Some(MenuCommand::Quit);
         }
     });
+
+    if let Some(path) = open_recent {
+        editor.open_world(&path, renderer);
+    }
 
     ui.menu_button("Edit", |ui| {
         let can_undo = editor.world.as_ref().is_some_and(|w| w.undo_stack.can_undo());
         let can_redo = editor.world.as_ref().is_some_and(|w| w.undo_stack.can_redo());
+        let undo_lbl = menu_label_with_key("Undo", editor.config.binding_for(KeyAction::Undo));
         if ui
-            .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
+            .add_enabled(can_undo, egui::Button::new(undo_lbl.as_ref()))
             .clicked()
         {
             ui.close();
-            editor.undo(renderer);
+            cmd = Some(MenuCommand::Undo);
         }
+        let redo_lbl = menu_label_with_key("Redo", editor.config.binding_for(KeyAction::Redo));
         if ui
-            .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
+            .add_enabled(can_redo, egui::Button::new(redo_lbl.as_ref()))
             .clicked()
         {
             ui.close();
-            editor.redo(renderer);
+            cmd = Some(MenuCommand::Redo);
         }
         ui.separator();
         let has_sel = editor.selection.box_.is_some();
+        let copy_lbl = menu_label_with_key("Copy", editor.config.binding_for(KeyAction::Copy));
         if ui
-            .add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)"))
+            .add_enabled(has_sel, egui::Button::new(copy_lbl.as_ref()))
             .clicked()
         {
             ui.close();
-            editor.copy_selection();
+            cmd = Some(MenuCommand::Copy);
         }
+        let cut_lbl = menu_label_with_key("Cut", editor.config.binding_for(KeyAction::Cut));
         if ui
-            .add_enabled(has_sel, egui::Button::new("Cut (Ctrl+X)"))
+            .add_enabled(has_sel, egui::Button::new(cut_lbl.as_ref()))
             .clicked()
         {
             ui.close();
-            editor.cut_selection(renderer);
+            cmd = Some(MenuCommand::Cut);
         }
+        let paste_lbl = menu_label_with_key("Paste", editor.config.binding_for(KeyAction::Paste));
         if ui
             .add_enabled(
                 !editor.copy_stack.is_empty(),
-                egui::Button::new("Paste (Ctrl+V)"),
+                egui::Button::new(paste_lbl.as_ref()),
             )
             .clicked()
         {
             ui.close();
-            editor.paste_from_clipboard();
+            cmd = Some(MenuCommand::Paste);
         }
         if ui
             .add_enabled(has_sel, egui::Button::new("Delete Blocks"))
             .clicked()
         {
             ui.close();
-            editor.delete_selected_blocks(renderer);
+            cmd = Some(MenuCommand::DeleteBlocks);
         }
-        if ui.button("Deselect (Ctrl+D)").clicked() {
+        let desel_lbl =
+            menu_label_with_key("Deselect", editor.config.binding_for(KeyAction::Deselect));
+        if ui.button(desel_lbl.as_ref()).clicked() {
             ui.close();
-            editor.selection.box_ = None;
-            editor.selection.corner_a = None;
+            cmd = Some(MenuCommand::Deselect);
         }
     });
 
     ui.menu_button("View", |ui| {
-        let mut is_2d = editor.camera.mode == ViewMode::Chunk2D;
-        if ui.checkbox(&mut is_2d, "2D Chunk View (Tab)").changed() {
-            editor.camera.mode = if is_2d {
-                ViewMode::Chunk2D
-            } else {
-                ViewMode::Perspective3D
-            };
-        }
+        let mut toggle = |checked: bool, label: &str, toggle_cmd: MenuCommand| {
+            let mut val = checked;
+            if ui.checkbox(&mut val, label).changed() {
+                cmd = Some(toggle_cmd);
+            }
+        };
+
+        let view_2d_lbl = menu_label_with_key(
+            "2D Chunk View",
+            editor.config.binding_for(KeyAction::ToggleViewMode),
+        );
+        toggle(
+            editor.camera.mode == ViewMode::Chunk2D,
+            view_2d_lbl.as_ref(),
+            MenuCommand::Toggle2DView,
+        );
         ui.separator();
-        let mut mesh_changed = false;
-        mesh_changed |= ui.checkbox(&mut editor.config.fast_leaves, "Fast Leaves").changed();
-        mesh_changed |= ui
-            .checkbox(&mut editor.config.rough_graphics, "Rough Graphics")
-            .changed();
-        mesh_changed |= ui
-            .checkbox(&mut editor.config.show_hidden_ores, "Show Hidden Ores")
-            .changed();
-        mesh_changed |= ui
-            .checkbox(&mut editor.config.show_barriers, "Show Barrier Blocks (B)")
-            .changed();
-        if mesh_changed {
-            mcedit_core::set_hide_barriers(!editor.config.show_barriers);
-            editor.config.save();
-            editor.invalidate_all_meshes(renderer);
-        }
+        toggle(
+            editor.config.fast_leaves,
+            "Fast Leaves",
+            MenuCommand::ToggleFastLeaves,
+        );
+        toggle(
+            editor.config.rough_graphics,
+            "Rough Graphics",
+            MenuCommand::ToggleRoughGraphics,
+        );
+        toggle(
+            editor.config.show_hidden_ores,
+            "Show Hidden Ores",
+            MenuCommand::ToggleHiddenOres,
+        );
+        let barriers_lbl = menu_label_with_key(
+            "Show Barrier Blocks",
+            editor.config.binding_for(KeyAction::ToggleBarriers),
+        );
+        toggle(
+            editor.config.show_barriers,
+            barriers_lbl.as_ref(),
+            MenuCommand::ToggleBarriers,
+        );
         ui.separator();
-        if ui
-            .checkbox(&mut editor.config.show_entities, "Show Entities")
-            .changed()
-        {
-            editor.config.save();
-        }
-        if ui
-            .checkbox(&mut editor.config.show_block_entities, "Show Block Entities")
-            .changed()
-        {
-            editor.config.save();
-        }
-        if ui
-            .checkbox(&mut editor.config.show_sign_text, "Show Sign Text")
-            .changed()
-        {
-            editor.config.save();
-        }
-        if ui
-            .checkbox(&mut editor.config.show_sign_commands, "Show Sign Commands")
-            .changed()
-        {
-            editor.config.save();
-        }
-        if ui
-            .checkbox(
-                &mut editor.config.show_entity_labels,
-                "Show Entity Names & Textures",
-            )
-            .changed()
-        {
-            editor.config.save();
-        }
-        if ui
-            .checkbox(
-                &mut editor.config.show_block_hud,
-                "Show Looked-At Block HUD (WAILA)",
-            )
-            .changed()
-        {
-            editor.config.save();
-        }
-        ui.checkbox(&mut editor.config.show_chunk_borders, "Show Chunk Borders");
-        if ui
-            .checkbox(&mut editor.config.show_floor_grid, "Show World Chunk Grid")
-            .changed()
-        {
-            editor.chunk_grid_dirty = true;
-            editor.config.save();
-        }
-        if ui
-            .checkbox(&mut editor.config.black_skybox, "Black Skybox")
-            .changed()
-        {
-            editor.config.save();
-        }
+        toggle(
+            editor.config.show_entities,
+            "Show Entities",
+            MenuCommand::ToggleEntities,
+        );
+        toggle(
+            editor.config.show_block_entities,
+            "Show Block Entities",
+            MenuCommand::ToggleBlockEntities,
+        );
+        toggle(
+            editor.config.show_sign_text,
+            "Show Sign Text",
+            MenuCommand::ToggleSignText,
+        );
+        toggle(
+            editor.config.show_sign_commands,
+            "Show Sign Commands",
+            MenuCommand::ToggleSignCommands,
+        );
+        toggle(
+            editor.config.show_entity_labels,
+            "Show Entity Names & Textures",
+            MenuCommand::ToggleEntityLabels,
+        );
+        toggle(
+            editor.config.show_block_hud,
+            "Show Looked-At Block HUD (WAILA)",
+            MenuCommand::ToggleBlockHud,
+        );
+        toggle(
+            editor.config.show_chunk_borders,
+            "Show Chunk Borders",
+            MenuCommand::ToggleChunkBorders,
+        );
+        toggle(
+            editor.config.show_floor_grid,
+            "Show World Chunk Grid",
+            MenuCommand::ToggleFloorGrid,
+        );
+        toggle(
+            editor.config.black_skybox,
+            "Black Skybox",
+            MenuCommand::ToggleBlackSkybox,
+        );
+        ui.separator();
+        toggle(
+            editor.show_profiler_overlay,
+            "Performance Overlay (F3)",
+            MenuCommand::TogglePerfOverlay,
+        );
+        toggle(
+            mcedit_core::profiler::trace_enabled(),
+            "Record Trace (F4)",
+            MenuCommand::ToggleTrace,
+        );
         ui.separator();
         if ui.button("Load Resource Pack...").clicked() {
             ui.close();
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Resource Pack", &["zip"])
-                .pick_file()
-            {
-                editor.config.resource_pack_path = Some(path.clone());
-                editor.config.save();
-                editor.pending_atlas_reload = Some(Some(path));
-            }
+            cmd = Some(MenuCommand::LoadResourcePack);
         }
         if editor.config.resource_pack_path.is_some()
             && ui.button("Reset to Default Textures").clicked()
         {
             ui.close();
-            editor.config.resource_pack_path = None;
-            editor.config.save();
-            editor.pending_atlas_reload = Some(None);
+            cmd = Some(MenuCommand::ResetDefaultTextures);
         }
     });
+
+    cmd
 }
 
 #[cfg(test)]

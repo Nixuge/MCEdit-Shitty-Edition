@@ -83,20 +83,7 @@ impl NbtCompound {
             let Some((_, val)) = self.entries.shift_remove_index(idx) else {
                 return false;
             };
-            // Re-insert preserving order via rebuild
-            let mut rebuilt = IndexMap::with_capacity(self.entries.len() + 1);
-            let mut inserted = false;
-            for (i, (k, v)) in self.entries.drain(..).enumerate() {
-                if i == idx {
-                    rebuilt.insert(new_key.clone(), val.clone());
-                    inserted = true;
-                }
-                rebuilt.insert(k, v);
-            }
-            if !inserted {
-                rebuilt.insert(new_key, val);
-            }
-            self.entries = rebuilt;
+            self.entries.shift_insert(idx, new_key, val);
             true
         } else {
             false
@@ -294,6 +281,10 @@ impl NbtList {
 
     pub fn items_mut(&mut self) -> &mut Vec<NbtTag> {
         &mut self.items
+    }
+
+    pub fn into_items(self) -> Vec<NbtTag> {
+        self.items
     }
 
     pub fn push(&mut self, tag: NbtTag) -> Result<()> {

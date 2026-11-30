@@ -3,6 +3,7 @@ use crate::config::{
     PanelBackgroundStyle,
 };
 use crate::editor::EditorState;
+use crate::keybinds::pretty_keybind;
 use egui::{Color32, Context, FontId, RichText, Stroke, Ui, Vec2};
 use mcedit_render::WorldRenderer;
 
@@ -83,46 +84,46 @@ fn accent_checkbox(
     accent_rgb: [u8; 3],
 ) -> egui::Response {
     ui.horizontal(|ui| {
-            let box_size = Vec2::splat(16.0);
-            let (rect, mut box_resp) = ui.allocate_exact_size(box_size, egui::Sense::click());
-            let label_resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
-            box_resp = box_resp.union(label_resp);
-            if box_resp.clicked() {
-                *checked = !*checked;
-                box_resp.mark_changed();
-            }
+        let box_size = Vec2::splat(16.0);
+        let (rect, mut box_resp) = ui.allocate_exact_size(box_size, egui::Sense::click());
+        let label_resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+        box_resp = box_resp.union(label_resp);
+        if box_resp.clicked() {
+            *checked = !*checked;
+            box_resp.mark_changed();
+        }
 
-            if ui.is_rect_visible(rect) {
-                let visuals = ui.style().interact(&box_resp);
-                let painter = ui.painter();
-                if *checked {
-                    let fill = accent_vivid_fill(accent_rgb);
-                    let stroke = if box_resp.hovered() {
-                        Stroke::new(1.2, Color32::WHITE)
-                    } else {
-                        Stroke::new(1.0, accent_bright(accent_rgb))
-                    };
-                    painter.rect(rect, 3.0, fill, stroke, egui::StrokeKind::Inside);
-
-                    let check_col = accent_contrast_fg(accent_rgb);
-                    let p0 = egui::pos2(rect.min.x + 3.5, rect.center().y + 0.5);
-                    let p1 = egui::pos2(rect.min.x + 6.5, rect.max.y - 4.0);
-                    let p2 = egui::pos2(rect.max.x - 3.5, rect.min.y + 4.0);
-                    painter.line_segment([p0, p1], Stroke::new(2.0, check_col));
-                    painter.line_segment([p1, p2], Stroke::new(2.0, check_col));
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact(&box_resp);
+            let painter = ui.painter();
+            if *checked {
+                let fill = accent_vivid_fill(accent_rgb);
+                let stroke = if box_resp.hovered() {
+                    Stroke::new(1.2, Color32::WHITE)
                 } else {
-                    painter.rect(
-                        rect,
-                        3.0,
-                        visuals.bg_fill,
-                        visuals.bg_stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                }
+                    Stroke::new(1.0, accent_bright(accent_rgb))
+                };
+                painter.rect(rect, 3.0, fill, stroke, egui::StrokeKind::Inside);
+
+                let check_col = accent_contrast_fg(accent_rgb);
+                let p0 = egui::pos2(rect.min.x + 3.5, rect.center().y + 0.5);
+                let p1 = egui::pos2(rect.min.x + 6.5, rect.max.y - 4.0);
+                let p2 = egui::pos2(rect.max.x - 3.5, rect.min.y + 4.0);
+                painter.line_segment([p0, p1], Stroke::new(2.0, check_col));
+                painter.line_segment([p1, p2], Stroke::new(2.0, check_col));
+            } else {
+                painter.rect(
+                    rect,
+                    3.0,
+                    visuals.bg_fill,
+                    visuals.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
             }
-            box_resp
-        })
-        .inner
+        }
+        box_resp
+    })
+    .inner
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -253,27 +254,22 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
 }
 
 fn draw_graphics_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer) {
+    let mut changed = false;
     ui.heading("Rendering");
     ui.add_space(6.0);
-    if ui
+    changed |= ui
         .add(
             egui::Slider::new(&mut editor.config.view_distance, 2..=1024)
                 .logarithmic(true)
                 .text("Render Distance (Chunks)"),
         )
-        .changed()
-    {
-        editor.config.save();
-    }
-    if ui
+        .changed();
+    changed |= ui
         .add(
             egui::Slider::new(&mut editor.config.detail_distance, 0..=128)
                 .text("LOD Start Distance (Chunks)"),
         )
-        .changed()
-    {
-        editor.config.save();
-    }
+        .changed();
     if ui
         .add(
             egui::Slider::new(&mut editor.config.vram_limit_mb, 128..=16384)
@@ -283,13 +279,11 @@ fn draw_graphics_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut World
     {
         renderer.vram_limit_bytes = editor.config.vram_limit_mb * 1024 * 1024;
         editor.request_reschedule();
-        editor.config.save();
+        changed = true;
     }
     let accent_rgb = editor.config.accent_color;
-    if accent_checkbox(ui, &mut editor.config.vsync, "VSync", accent_rgb).changed() {
-        editor.config.save();
-    }
-    if ui
+    changed |= accent_checkbox(ui, &mut editor.config.vsync, "VSync", accent_rgb).changed();
+    changed |= ui
         .add_enabled(
             !editor.config.vsync,
             egui::Slider::new(&mut editor.config.max_fps, 0..=1000)
@@ -303,10 +297,7 @@ fn draw_graphics_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut World
                 })
                 .text("Max FPS (0 = Unlimited)"),
         )
-        .changed()
-    {
-        editor.config.save();
-    }
+        .changed();
 
     ui.add_space(10.0);
     ui.separator();
@@ -322,24 +313,21 @@ fn draw_graphics_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut World
         .changed()
     {
         editor.camera.base_speed = editor.config.camera_speed;
-        editor.config.save();
+        changed = true;
     }
     if ui
         .add(egui::Slider::new(&mut editor.config.fov_deg, 30.0..=110.0).text("Field of View"))
         .changed()
     {
         editor.camera.fov_deg = editor.config.fov_deg;
-        editor.config.save();
+        changed = true;
     }
-    if ui
+    changed |= ui
         .add(
             egui::Slider::new(&mut editor.config.mouse_sensitivity, 0.05..=0.6)
                 .text("Mouse Sensitivity"),
         )
-        .changed()
-    {
-        editor.config.save();
-    }
+        .changed();
     if accent_checkbox(
         ui,
         &mut editor.config.fly_mode,
@@ -349,88 +337,72 @@ fn draw_graphics_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut World
     .changed()
     {
         editor.camera.fly_mode = editor.config.fly_mode;
-        editor.config.save();
+        changed = true;
     }
     if accent_checkbox(ui, &mut editor.config.autobrake, "Autobrake", accent_rgb).changed() {
         editor.camera.autobrake = editor.config.autobrake;
+        changed = true;
+    }
+
+    if changed {
         editor.config.save();
     }
 }
 
 fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer) {
     let accent_rgb = editor.config.accent_color;
+    let mut changed = false;
     ui.heading("In-World Overlays");
     ui.add_space(6.0);
-    if accent_checkbox(
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_sign_text,
         "Show Sign Text",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_sign_commands,
         "Show Sign Commands",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_entity_labels,
         "Show Entity Names & Textures",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_block_hud,
         "Show Looked-At Block HUD (WAILA)",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_entities,
         "Show Entity Boxes",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_block_entities,
         "Show Block Entity Boxes",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
-    if accent_checkbox(
+    .changed();
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.show_chunk_borders,
         "Show Chunk Borders",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
+    .changed();
     if accent_checkbox(
         ui,
         &mut editor.config.show_floor_grid,
@@ -439,19 +411,16 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
     )
     .changed()
     {
-        editor.chunk_grid_dirty = true;
-        editor.config.save();
+        editor.mark_chunk_grid_dirty();
+        changed = true;
     }
-    if accent_checkbox(
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.black_skybox,
         "Black Skybox",
         accent_rgb,
     )
-    .changed()
-    {
-        editor.config.save();
-    }
+    .changed();
 
     ui.add_space(10.0);
     ui.separator();
@@ -489,19 +458,16 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
     .changed();
     if mesh_changed {
         mcedit_core::set_hide_barriers(!editor.config.show_barriers);
-        editor.config.save();
         editor.invalidate_all_meshes(renderer);
+        changed = true;
     }
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("Accent Color:");
-        if ui
+        changed |= ui
             .color_edit_button_srgb(&mut editor.config.accent_color)
-            .changed()
-        {
-            editor.config.save();
-        }
+            .changed();
         let [r, g, b] = editor.config.accent_color;
         ui.label(
             RichText::new(format!("#{r:02x}{g:02x}{b:02x}"))
@@ -529,14 +495,14 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
                 .min_size(Vec2::splat(16.0));
             if ui.add(swatch).on_hover_text(name).clicked() {
                 editor.config.accent_color = rgb;
-                editor.config.save();
+                changed = true;
             }
         }
         if editor.config.accent_color != DEFAULT_ACCENT_COLOR
             && ui.small_button("Reset").clicked()
         {
             editor.config.accent_color = DEFAULT_ACCENT_COLOR;
-            editor.config.save();
+            changed = true;
         }
     });
 
@@ -553,16 +519,21 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
             });
         if style != editor.config.left_panel_style {
             editor.config.left_panel_style = style;
-            editor.config.save();
+            changed = true;
         }
     });
+
+    if changed {
+        editor.config.save();
+    }
 }
 
 fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
     let accent_rgb = editor.config.accent_color;
+    let mut changed = false;
     ui.heading("World & Editor Behavior");
     ui.add_space(6.0);
-    if accent_checkbox(
+    changed |= accent_checkbox(
         ui,
         &mut editor.config.keep_position_on_reload,
         "Keep position between map reloads",
@@ -571,10 +542,7 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
     .on_hover_text(
         "Preserves camera position, angle, and dimension when reloading or switching worlds while the app stays open (resets on app relaunch).",
     )
-    .changed()
-    {
-        editor.config.save();
-    }
+    .changed();
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("Behavior on Open Invalid World:");
@@ -588,7 +556,7 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
             });
         if behavior != editor.config.invalid_world_behavior {
             editor.config.invalid_world_behavior = behavior;
-            editor.config.save();
+            changed = true;
         }
     });
     ui.horizontal(|ui| {
@@ -603,7 +571,7 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
             });
         if behavior != editor.config.file_menu_escape_behavior {
             editor.config.file_menu_escape_behavior = behavior;
-            editor.config.save();
+            changed = true;
         }
     });
     ui.horizontal(|ui| {
@@ -615,9 +583,13 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
             if let Some(w) = &mut editor.world {
                 w.undo_stack.set_limit(editor.config.undo_limit);
             }
-            editor.config.save();
+            changed = true;
         }
     });
+
+    if changed {
+        editor.config.save();
+    }
 }
 
 fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mut String) {
@@ -636,15 +608,9 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
             search_query.clear();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let any_modified = KeyAction::ALL.iter().any(|&a| {
-                editor
-                    .config
-                    .keybinds
-                    .get(&a)
-                    .map(|s| s.as_str())
-                    .unwrap_or("")
-                    != a.default_binding()
-            });
+            let any_modified = KeyAction::ALL
+                .iter()
+                .any(|&a| editor.config.binding_for(a) != a.default_binding());
             if ui
                 .add_enabled(any_modified, egui::Button::new("Reset All Defaults"))
                 .clicked()
@@ -665,95 +631,88 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
     let q = search_query.trim().to_ascii_lowercase();
     let accent_rgb = editor.config.accent_color;
 
-    // Snapshot bindings for conflict detection
-    let snapshot: Vec<(KeyAction, String)> = KeyAction::ALL
-        .iter()
-        .map(|&a| {
-            let b = editor
-                .config
-                .keybinds
-                .get(&a)
-                .cloned()
-                .unwrap_or_default();
-            (a, b)
-        })
-        .collect();
-
-    let mut changed_any = false;
+    enum KeybindUiAction {
+        Reset(KeyAction),
+        Clear(KeyAction),
+        ToggleCapture(KeyAction),
+    }
+    let mut pending_action: Option<KeybindUiAction> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("settings_keybinds_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (cat_idx, cat) in KeyCategory::ALL.iter().copied().enumerate() {
-                let matching: Vec<KeyAction> = KeyAction::ALL
-                    .iter()
-                    .copied()
-                    .filter(|&a| a.category() == cat)
-                    .filter(|&a| {
-                        if q.is_empty() {
-                            return true;
+            let mut shown_any_cat = false;
+            for cat in KeyCategory::ALL {
+                let mut cat_header_drawn = false;
+
+                for act in KeyAction::ALL {
+                    if act.category() != cat {
+                        continue;
+                    }
+                    let cur_binding = editor.config.binding_for(act);
+                    if !q.is_empty()
+                        && !act.label().to_ascii_lowercase().contains(&q)
+                        && !cur_binding.to_ascii_lowercase().contains(&q)
+                        && !pretty_keybind(cur_binding).to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+
+                    if !cat_header_drawn {
+                        if shown_any_cat {
+                            ui.add_space(8.0);
                         }
-                        let cur = editor
-                            .config
-                            .keybinds
-                            .get(&a)
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
-                        a.label().to_ascii_lowercase().contains(&q)
-                            || cur.to_ascii_lowercase().contains(&q)
-                            || pretty_keybind(cur).to_ascii_lowercase().contains(&q)
-                    })
-                    .collect();
+                        ui.label(
+                            RichText::new(cat.label())
+                                .strong()
+                                .size(13.0)
+                                .color(accent_bright(accent_rgb)),
+                        );
+                        ui.separator();
+                        cat_header_drawn = true;
+                        shown_any_cat = true;
+                    }
 
-                if matching.is_empty() {
-                    continue;
-                }
-                if cat_idx > 0 {
-                    ui.add_space(8.0);
-                }
-                ui.label(
-                    RichText::new(cat.label())
-                        .strong()
-                        .size(13.0)
-                        .color(accent_bright(accent_rgb)),
-                );
-                ui.separator();
-
-                for act in matching {
-                    let cur_binding = editor
-                        .config
-                        .keybinds
-                        .get(&act)
-                        .cloned()
-                        .unwrap_or_default();
                     let is_capturing = editor.rebinding_action == Some(act);
                     let is_default = cur_binding == act.default_binding();
 
-                    // Detect duplicate bindings across actions
-                    let conflicts: Vec<&'static str> = if cur_binding.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        snapshot
-                            .iter()
-                            .filter(|(other, other_b)| {
-                                *other != act && other_b.eq_ignore_ascii_case(&cur_binding)
-                            })
-                            .map(|(other, _)| other.label())
-                            .collect()
-                    };
+                    // Detect duplicate bindings across actions without cloning strings
+                    let cur_trimmed = cur_binding.trim();
+                    let has_conflict = !cur_trimmed.is_empty()
+                        && KeyAction::ALL.iter().any(|&other| {
+                            other != act
+                                && editor
+                                    .config
+                                    .binding_for(other)
+                                    .eq_ignore_ascii_case(cur_binding)
+                        });
 
                     ui.horizontal(|ui| {
                         ui.set_min_height(26.0);
                         ui.label(act.label());
 
-                        if !conflicts.is_empty() {
+                        if has_conflict {
                             ui.label(
                                 RichText::new("!")
                                     .strong()
                                     .color(Color32::from_rgb(255, 190, 75)),
                             )
-                            .on_hover_text(format!("Also bound to: {}", conflicts.join(", ")));
+                            .on_hover_ui(|ui| {
+                                let conflicts: Vec<&'static str> = KeyAction::ALL
+                                    .iter()
+                                    .copied()
+                                    .filter(|&other| {
+                                        other != act
+                                            && editor
+                                                .config
+                                                .binding_for(other)
+                                                .eq_ignore_ascii_case(cur_binding)
+                                    })
+                                    .map(KeyAction::label)
+                                    .collect();
+                                ui.label(format!("Also bound to: {}", conflicts.join(", ")));
+                            });
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -763,20 +722,15 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
                                     !is_default,
                                     egui::Button::new("Reset").min_size(Vec2::new(46.0, 22.0)),
                                 )
-                                .on_hover_text(format!(
-                                    "Reset to default ({})",
-                                    pretty_keybind(act.default_binding())
-                                ))
+                                .on_hover_ui(|ui| {
+                                    ui.label(format!(
+                                        "Reset to default ({})",
+                                        pretty_keybind(act.default_binding())
+                                    ));
+                                })
                                 .clicked()
                             {
-                                editor
-                                    .config
-                                    .keybinds
-                                    .insert(act, act.default_binding().to_string());
-                                if is_capturing {
-                                    editor.rebinding_action = None;
-                                }
-                                changed_any = true;
+                                pending_action = Some(KeybindUiAction::Reset(act));
                             }
 
                             // Clear / unbind
@@ -788,11 +742,7 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
                                 .on_hover_text("Unbind key")
                                 .clicked()
                             {
-                                editor.config.keybinds.insert(act, String::new());
-                                if is_capturing {
-                                    editor.rebinding_action = None;
-                                }
-                                changed_any = true;
+                                pending_action = Some(KeybindUiAction::Clear(act));
                             }
 
                             // Styled click-to-capture keycap button
@@ -803,23 +753,23 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
                                     Stroke::new(1.5, accent_bright(accent_rgb)),
                                     accent_contrast_fg(accent_rgb),
                                 )
-                            } else if cur_binding.trim().is_empty() {
+                            } else if cur_trimmed.is_empty() {
                                 (
                                     "Unbound".to_string(),
                                     Color32::from_rgba_unmultiplied(32, 32, 34, 185),
                                     Stroke::new(1.0, Color32::from_rgb(68, 68, 72)),
                                     Color32::from_rgb(135, 135, 142),
                                 )
-                            } else if !conflicts.is_empty() {
+                            } else if has_conflict {
                                 (
-                                    pretty_keybind(&cur_binding),
+                                    pretty_keybind(cur_binding),
                                     Color32::from_rgba_unmultiplied(74, 28, 28, 225),
                                     Stroke::new(1.3, Color32::from_rgb(235, 95, 95)),
                                     Color32::from_rgb(255, 200, 200),
                                 )
                             } else {
                                 (
-                                    pretty_keybind(&cur_binding),
+                                    pretty_keybind(cur_binding),
                                     accent_keycap_fill(accent_rgb),
                                     Stroke::new(1.0, accent_keycap_stroke(accent_rgb)),
                                     Color32::from_rgb(244, 244, 246),
@@ -841,7 +791,7 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
                                 .on_hover_text("Click to capture a new keybind (Esc to cancel)")
                                 .clicked()
                             {
-                                editor.rebinding_action = if is_capturing { None } else { Some(act) };
+                                pending_action = Some(KeybindUiAction::ToggleCapture(act));
                             }
                         });
                     });
@@ -849,62 +799,32 @@ fn draw_keybindings_tab(ui: &mut Ui, editor: &mut EditorState, search_query: &mu
             }
         });
 
-    if changed_any {
-        editor.config.save();
-    }
-}
-
-/// Formats stored keybind tokens nicely for keycap buttons (e.g. `"Ctrl+Z"` -> `"Ctrl + Z"` or `"Cmd + Z"` on macOS).
-pub fn pretty_keybind(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "Unbound".to_string();
-    }
-    trimmed
-        .split('+')
-        .map(|tok| {
-            let t = tok.trim();
-            match t.to_ascii_uppercase().as_str() {
-                "CTRL" | "CONTROL" => {
-                    if cfg!(target_os = "macos") {
-                        "Cmd/Ctrl".to_string()
-                    } else {
-                        "Ctrl".to_string()
-                    }
+    if let Some(act) = pending_action {
+        match act {
+            KeybindUiAction::Reset(a) => {
+                editor
+                    .config
+                    .keybinds
+                    .insert(a, a.default_binding().to_string());
+                if editor.rebinding_action == Some(a) {
+                    editor.rebinding_action = None;
                 }
-                "CMD" | "SUPER" => "Cmd".to_string(),
-                "ALT" | "OPTION" => {
-                    if cfg!(target_os = "macos") {
-                        "Opt".to_string()
-                    } else {
-                        "Alt".to_string()
-                    }
-                }
-                "SHIFT" => "Shift".to_string(),
-                "LSHIFT" => "L-Shift".to_string(),
-                "RSHIFT" => "R-Shift".to_string(),
-                "LCONTROL" | "LCTRL" => "L-Ctrl".to_string(),
-                "RCONTROL" | "RCTRL" => "R-Ctrl".to_string(),
-                "LALT" => "L-Alt".to_string(),
-                "RALT" => "R-Alt".to_string(),
-                "SPACE" => "Space".to_string(),
-                "TAB" => "Tab".to_string(),
-                "ENTER" | "RETURN" => "Enter".to_string(),
-                "DELETE" | "DEL" => "Delete".to_string(),
-                "BACKSPACE" => "Backspace".to_string(),
-                "PAGEUP" | "PGUP" => "PageUp".to_string(),
-                "PAGEDOWN" | "PGDN" => "PageDown".to_string(),
-                "LEFT" | "ARROWLEFT" => "Left".to_string(),
-                "RIGHT" | "ARROWRIGHT" => "Right".to_string(),
-                "UP" | "ARROWUP" => "Up".to_string(),
-                "DOWN" | "ARROWDOWN" => "Down".to_string(),
-                "COMMA" | "," => ",".to_string(),
-                "PERIOD" | "." => ".".to_string(),
-                "BRACKETLEFT" | "[" => "[".to_string(),
-                "BRACKETRIGHT" | "]" => "]".to_string(),
-                _ => t.to_string(),
+                editor.config.save();
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
+            KeybindUiAction::Clear(a) => {
+                editor.config.keybinds.insert(a, String::new());
+                if editor.rebinding_action == Some(a) {
+                    editor.rebinding_action = None;
+                }
+                editor.config.save();
+            }
+            KeybindUiAction::ToggleCapture(a) => {
+                editor.rebinding_action = if editor.rebinding_action == Some(a) {
+                    None
+                } else {
+                    Some(a)
+                };
+            }
+        }
+    }
 }

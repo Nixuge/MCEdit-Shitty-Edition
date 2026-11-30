@@ -47,6 +47,10 @@ impl BrushToolState {
             .unwrap_or("fill")
     }
 
+    pub fn is_surface_mode(&self, plugins: &PluginRegistry) -> bool {
+        matches!(self.selected_mode_id(plugins), "fill" | "varied_fill" | "paste")
+    }
+
     pub fn build_preview_volume(
         &self,
         plugins: &PluginRegistry,
@@ -111,23 +115,42 @@ pub fn handle_paint_at(
     let Some(brush) = editor.plugins.brushes.get(mode_idx) else {
         return;
     };
-    let mode_id = brush.id().to_string();
+    let mode_id = brush.id();
+    let brush_label = format!("Brush: {}", brush.display_name());
     let params = editor
         .brush
         .params_by_id
-        .get(&mode_id)
+        .get(mode_id)
         .cloned()
         .unwrap_or_default();
     let mask = editor.brush.mask.clone();
     let seed = editor.brush.stroke_seed;
-    let clipboard = editor.copy_stack.first().map(|e| e.volume.clone());
+    let clipboard = if mode_id == "paste" {
+        editor.copy_stack.first().map(|e| &e.volume)
+    } else {
+        None
+    };
+
+    // Precompute the exact dirty box so Undo/Redo invalidates only touched chunks instead of the whole world.
+    let point_box = |pt: IVec3| -> mcedit_core::BoundingBox {
+        if mode_id == "paste"
+            && let Some(vol) = clipboard
+        {
+            let origin = pt - IVec3::new(vol.size.x as i32 / 2, 0, vol.size.z as i32 / 2);
+            mcedit_core::BoundingBox::from_origin_size(origin, vol.size.as_ivec3())
+        } else {
+            mask.bounding_box(pt)
+        }
+    };
+    let stroke_box = points.iter().copied().map(point_box).reduce(mcedit_core::BoundingBox::union);
 
     let Some(world) = &mut editor.world else {
         return;
     };
     let dim = world.active_dim;
-    let mut tx = EditTransaction::new(format!("Brush: {}", brush.display_name()), dim, None);
-    let mut total_box = None;
+    let mut tx = EditTransaction::new(brush_label, dim, stroke_box);
+    let mut painted_box: Option<mcedit_core::BoundingBox> = None;
+    let mut stroke_err: Option<String> = None;
 
     for pt in points {
         let mut ctx = PluginContext {
@@ -135,22 +158,25 @@ pub fn handle_paint_at(
             dim,
             tx: &mut tx,
             progress: ProgressHandle::new(Arc::new(AtomicBool::new(false))),
-            active_clipboard: clipboard.as_ref(),
+            active_clipboard: clipboard,
             message: None,
         };
         if let Err(err) = brush.apply_point(&mut ctx, pt, &mask, &params, seed) {
-            editor.set_toast(err);
-            return;
+            stroke_err = Some(err);
+            break;
         }
-        let b = mask.bounding_box(pt);
-        total_box = Some(match total_box {
+        let b = point_box(pt);
+        painted_box = Some(match painted_box {
             Some(prev) => mcedit_core::BoundingBox::union(prev, b),
             None => b,
         });
     }
     tx.commit(world);
-    if let Some(b) = total_box {
+    if let Some(b) = painted_box {
         editor.invalidate_box(b, renderer);
+    }
+    if let Some(err) = stroke_err {
+        editor.set_toast(err);
     }
 }
 
@@ -233,24 +259,14 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
         let defs = brush.params();
         let params = editor.brush.params_by_id.entry(bid.clone()).or_default();
         if let Some(pick_key) = param_ui::draw_param_form(ui, &defs, params) {
-            let current = match params.get(&pick_key) {
-                Some(mcedit_plugins::ParamValue::Block { state, match_base_only }) => {
-                    (state.clone(), *match_base_only)
-                }
-                _ => (BlockState::new("minecraft:stone"), false),
-            };
-            let allow_wild = defs.iter().any(|d| {
-                d.key == pick_key
-                    && matches!(d.kind, mcedit_plugins::ParamKind::Block { allow_wildcard: true, .. })
-            });
-            editor.block_picker = Some(crate::ui::block_picker::BlockPickerModal::new(
+            editor.block_picker = Some(param_ui::block_picker_for_param(
+                &defs,
+                params,
+                &pick_key,
                 crate::ui::block_picker::BlockPickerTarget::BrushParam {
                     brush_id: bid,
-                    key: pick_key,
+                    key: pick_key.clone(),
                 },
-                current.0,
-                allow_wild,
-                current.1,
             ));
         }
     }

@@ -35,7 +35,7 @@ fn parse_args() -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--detail-radius" => {
-                detail_radius = it.next().and_then(|v| v.parse().ok()).unwrap_or(12)
+                detail_radius = it.next().and_then(|v| v.parse().ok()).unwrap_or(12);
             }
             "--lod-tiles" => lod_tiles = it.next().and_then(|v| v.parse().ok()).unwrap_or(16),
             "--trace" => trace = it.next().map(PathBuf::from),
@@ -389,7 +389,8 @@ fn main() {
         load_us += t.elapsed().as_micros();
         lod_chunks += voxels.len();
         let t = Instant::now();
-        let _ = mesh_lod_voxel_tile(*rx8, *rz8, &voxels, 2, &palette, min_y);
+        let r = reg.read();
+        let _ = mesh_lod_voxel_tile(*rx8, *rz8, &voxels, 2, &palette, min_y, &r);
         mesh_us += t.elapsed().as_micros();
     }
     println!(

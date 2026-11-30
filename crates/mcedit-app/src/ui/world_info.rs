@@ -139,7 +139,10 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
             w.undo_stack.push(UndoEntry {
                 label: "Edit World Info".into(),
                 dirty_box: None,
-                kind: UndoKind::Metadata { before, after },
+                kind: UndoKind::Metadata {
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
             });
             editor.set_toast("Updated World Info.");
         }

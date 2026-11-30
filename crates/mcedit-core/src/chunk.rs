@@ -5,15 +5,14 @@ use mcedit_nbt::NbtCompound;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::large_enum_variant)]
 pub enum BiomeStorage {
-    Columns2D([u8; 256]),
+    Columns2D(Box<[u8; 256]>),
     Cells3D(BTreeMap<i32, [u8; 64]>),
 }
 
 impl Default for BiomeStorage {
     fn default() -> Self {
-        Self::Columns2D([1u8; 256]) // Plains default
+        Self::Columns2D(Box::new([1u8; 256])) // Plains default
     }
 }
 
@@ -119,12 +118,11 @@ impl Chunk {
             return false;
         }
         let sec = self.sections.entry(sy).or_default();
-        let old = sec.get_block(x & 15, ly, z & 15);
-        if old == block {
+        if !sec.set_block(x & 15, ly, z & 15, block) {
             return false;
         }
-        sec.set_block(x & 15, ly, z & 15, block);
         self.dirty = true;
+        self.needs_lighting = true;
         true
     }
 

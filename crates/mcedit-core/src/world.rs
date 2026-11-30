@@ -1,7 +1,7 @@
 use crate::block::{BlockRegistry, BlockStateId};
 use crate::chunk::Chunk;
 use crate::format::{FormatResult, WorldFormat};
-use crate::math::{BoundingBox, ChunkPos};
+use crate::math::ChunkPos;
 use crate::undo::UndoStack;
 use ahash::{AHashMap, AHashSet};
 use glam::{DVec3, IVec3, UVec3};
@@ -180,36 +180,19 @@ impl PlayerData {
                 _ => DimensionId::Overworld,
             };
         }
-        if let Some(pos_list) = self.raw_nbt.get_list("Pos")
-            && pos_list.len() == 3
-        {
-            let nums: Vec<f64> = pos_list
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Double(v) => Some(*v),
-                    NbtTag::Float(v) => Some(*v as f64),
-                    _ => None,
-                })
-                .collect();
-            if nums.len() == 3 {
-                self.pos = DVec3::new(nums[0], nums[1], nums[2]);
-            }
+        if let Some([x, y, z]) = crate::ops::read_nbt_pos3(&self.raw_nbt) {
+            self.pos = DVec3::new(x, y, z);
         }
         if let Some(rot_list) = self.raw_nbt.get_list("Rotation")
-            && rot_list.len() == 2
+            && let [a, b] = rot_list.items()
         {
-            let nums: Vec<f32> = rot_list
-                .items()
-                .iter()
-                .filter_map(|t| match t {
-                    NbtTag::Float(v) => Some(*v),
-                    NbtTag::Double(v) => Some(*v as f32),
-                    _ => None,
-                })
-                .collect();
-            if nums.len() == 2 {
-                self.rotation = [nums[0], nums[1]];
+            let to_f32 = |t: &NbtTag| match t {
+                NbtTag::Float(v) => Some(*v),
+                NbtTag::Double(v) => Some(*v as f32),
+                _ => None,
+            };
+            if let (Some(yaw), Some(pitch)) = (to_f32(a), to_f32(b)) {
+                self.rotation = [yaw, pitch];
             }
         }
     }
@@ -462,6 +445,7 @@ impl World {
     }
 
     pub fn mark_chunk_deleted(&mut self, dim: DimensionId, pos: ChunkPos) {
+        self.readonly_clean_chunks.remove(&(dim, pos));
         self.clean_cache.remove(&(dim, pos));
         self.dirty_chunks.insert((dim, pos), None);
     }
@@ -512,24 +496,25 @@ impl World {
         }
         let reg_arc = self.registry.clone();
         let dirty_keys: Vec<(DimensionId, ChunkPos)> = self.dirty_chunks.keys().copied().collect();
-        for (dim, pos) in dirty_keys {
-            if let Some(opt_chunk) = self.dirty_chunks.remove(&(dim, pos)) {
-                match opt_chunk {
-                    Some(mut chunk) => {
-                        {
-                            let reg = reg_arc.read();
+        {
+            let reg = reg_arc.read();
+            for (dim, pos) in dirty_keys {
+                if let Some(opt_chunk) = self.dirty_chunks.remove(&(dim, pos)) {
+                    match opt_chunk {
+                        Some(mut chunk) => {
                             chunk.recompute_heightmap(&reg);
                             chunk.prune_empty_sections();
                             chunk.dirty = false;
+                            chunk.needs_lighting = false;
                             self.format.save_chunk(dim, &chunk, &reg)?;
+                            self.known_chunks.entry(dim).or_default().insert(pos);
+                            self.insert_clean_cache((dim, pos), chunk);
                         }
-                        self.known_chunks.entry(dim).or_default().insert(pos);
-                        self.insert_clean_cache((dim, pos), chunk);
-                    }
-                    None => {
-                        self.format.delete_chunk(dim, pos)?;
-                        if let Some(set) = self.known_chunks.get_mut(&dim) {
-                            set.remove(&pos);
+                        None => {
+                            self.format.delete_chunk(dim, pos)?;
+                            if let Some(set) = self.known_chunks.get_mut(&dim) {
+                                set.remove(&pos);
+                            }
                         }
                     }
                 }
@@ -564,21 +549,12 @@ impl World {
         Ok(())
     }
 
-    pub fn ensure_clean_chunks_loaded(&mut self, dim: DimensionId, coords: impl Iterator<Item = ChunkPos>) -> FormatResult<()> {
-        for pos in coords {
-            let _ = self.get_chunk(dim, pos)?;
-        }
-        Ok(())
-    }
-
-    pub fn bounding_box_chunks(&self, box_: BoundingBox) -> Vec<ChunkPos> {
-        box_.iter_chunks().collect()
-    }
-
     fn insert_clean_cache(&mut self, key: (DimensionId, ChunkPos), chunk: Chunk) {
-        if self.clean_cache.len() >= self.cache_capacity
-            && let Some(evict_key) = self.cache_order.pop_front()
-        {
+        while self.clean_cache.len() >= self.cache_capacity {
+            let Some(evict_key) = self.cache_order.pop_front() else {
+                break;
+            };
+            self.readonly_clean_chunks.remove(&evict_key);
             self.clean_cache.remove(&evict_key);
         }
         self.clean_cache.insert(key, chunk);

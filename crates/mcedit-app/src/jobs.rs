@@ -34,11 +34,6 @@ impl JobProgress {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    #[allow(dead_code)]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
-    }
-
     pub fn fraction(&self) -> Option<f32> {
         let t = self.total.load(Ordering::Relaxed);
         if t == 0 {

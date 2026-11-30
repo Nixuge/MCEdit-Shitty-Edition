@@ -1,12 +1,14 @@
-use crate::atlas::{LodColorTable, TextureAtlas};
+use crate::atlas::LodColorTable;
 use crate::mesher::{
-    ChunkNeighborSnapshot, LodTileOccupancy, MeshBucket, MeshOptions, PackedCubeQuad,
-    SectionMeshData, greedy_merge_2d, is_ore, mesh_chunk_full, mesh_lod_overhead_tile,
-    mesh_lod_voxel_tile, mesh_section_into, scale_rgb, shaded_color, unit_face_corners,
+    ChunkNeighborSnapshot, FENCE_DIRS, GreedySliceQuad, LodTileOccupancy, MeshBucket, MeshOptions,
+    PackedCubeQuad, SectionMeshData, connects_to_fence, emit_lod_voxel_faces, emit_non_cube_shape,
+    greedy_merge_2d, is_cube_shape, is_ore, mesh_chunk_full, mesh_lod_overhead_tile,
+    mesh_lod_voxel_tile, mesh_section_into, non_cube_bucket, push_unpacked_greedy_face, scale_rgb,
+    shaded_color, unit_face_corners,
 };
 use mcedit_core::{
-    BlockMeta, BlockRegistry, BlockShape, BlockStateId, Chunk, ChunkPos, CompareConfig,
-    CompareViewMode, DiffKind, Face, LodChunkSurface, LodChunkVoxels, classify_block_diff,
+    BlockRegistry, BlockShape, BlockStateId, Chunk, ChunkPos, CompareConfig, CompareViewMode,
+    DiffKind, Face, LodChunkSurface, LodChunkVoxels, classify_block_diff,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -200,24 +202,6 @@ impl CompareWorldBSnapshot {
             }
         }
         true
-    }
-}
-
-#[inline]
-fn emit_box_all_faces_lit(
-    light: u8,
-    min: [f32; 3],
-    max: [f32; 3],
-    meta: &BlockMeta,
-    bucket: &mut MeshBucket,
-    alpha: u8,
-) {
-    let eff_light = light.max(10);
-    for face in Face::ALL {
-        let color = shaded_color(meta, face, eff_light, alpha);
-        let uv = TextureAtlas::tile_uv(meta.face_tiles[face.index()]);
-        let corners = unit_face_corners(face, min, max);
-        bucket.push_quad(corners, uv, color);
     }
 }
 
@@ -497,16 +481,7 @@ fn mesh_section_compare_into(
                     }
                     let id = cell_ids[vox_idx];
                     let meta = reg.get_meta(id);
-                    let is_cube_shape = opts.rough_graphics
-                        || matches!(
-                            meta.shape,
-                            BlockShape::Cube
-                                | BlockShape::Leaves
-                                | BlockShape::Glass
-                                | BlockShape::Chest
-                                | BlockShape::Liquid
-                        );
-                    if !is_cube_shape {
+                    if !is_cube_shape(meta.shape, opts.rough_graphics) {
                         has_non_cube = true;
                         grid[cell_idx] = CompareGreedyFace::default();
                         continue;
@@ -677,46 +652,6 @@ fn mesh_section_compare_into(
                         }
                     } else {
                         let top_trim = if cell.bucket_kind == 5 { 0.125f32 } else { 0.0f32 };
-                        let (min, max) = match face {
-                            Face::East | Face::West => (
-                                [
-                                    cx_off + slice as f32,
-                                    (base_y + v0 as i32) as f32,
-                                    cz_off + u0 as f32,
-                                ],
-                                [
-                                    cx_off + (slice + 1) as f32,
-                                    (base_y + (v0 + dv) as i32) as f32 - top_trim,
-                                    cz_off + (u0 + du) as f32,
-                                ],
-                            ),
-                            Face::Up | Face::Down => (
-                                [
-                                    cx_off + u0 as f32,
-                                    (base_y + slice as i32) as f32,
-                                    cz_off + v0 as f32,
-                                ],
-                                [
-                                    cx_off + (u0 + du) as f32,
-                                    (base_y + (slice + 1) as i32) as f32 - top_trim,
-                                    cz_off + (v0 + dv) as f32,
-                                ],
-                            ),
-                            Face::South | Face::North => (
-                                [
-                                    cx_off + u0 as f32,
-                                    (base_y + v0 as i32) as f32,
-                                    cz_off + slice as f32,
-                                ],
-                                [
-                                    cx_off + (u0 + du) as f32,
-                                    (base_y + (v0 + dv) as i32) as f32 - top_trim,
-                                    cz_off + (slice + 1) as f32,
-                                ],
-                            ),
-                        };
-                        let uv = TextureAtlas::tiled_uv(cell.tile, du, dv);
-                        let corners = unit_face_corners(face, min, max);
                         let bucket = match cell.diff_slot {
                             SLOT_MISMATCH_RED => &mut out.diff_red,
                             SLOT_ONLY_A_GRAY => &mut out.diff_gray_a,
@@ -727,7 +662,21 @@ fn mesh_section_compare_into(
                                 _ => &mut out.opaque,
                             },
                         };
-                        bucket.push_quad(corners, uv, cell.color);
+                        push_unpacked_greedy_face(
+                            bucket,
+                            face,
+                            [cx_off, base_y as f32, cz_off],
+                            GreedySliceQuad {
+                                slice,
+                                u0,
+                                v0,
+                                du,
+                                dv,
+                                top_trim,
+                            },
+                            cell.tile,
+                            cell.color,
+                        );
                     }
                     u0 += du;
                 }
@@ -739,7 +688,9 @@ fn mesh_section_compare_into(
         return;
     }
 
-    // 3. Non-cube blocks (stairs, slabs, fences, plants, torches, doors, etc.)
+    // 3. Non-cube blocks (stairs, slabs, fences, plants, torches, doors, signs, etc.)
+    let chunk_wx0 = target_pos.cx() * 16;
+    let chunk_wz0 = target_pos.cz() * 16;
     for ly in 0..16usize {
         let wy = base_y + ly as i32;
         for lz in 0..16usize {
@@ -751,174 +702,35 @@ fn mesh_section_compare_into(
                 }
                 let id = cell_ids[idx];
                 let meta = reg.get_meta(id);
-                if meta.is_air
-                    || matches!(
-                        meta.shape,
-                        BlockShape::Cube
-                            | BlockShape::Leaves
-                            | BlockShape::Glass
-                            | BlockShape::Chest
-                            | BlockShape::Liquid
-                            | BlockShape::Air
-                    )
+                if meta.is_air || is_cube_shape(meta.shape, false) || meta.shape == BlockShape::Air
                 {
                     continue;
                 }
+
+                let fence_mask = if matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
+                {
+                    let mut mask = 0u8;
+                    for (bit, &(dx, dz)) in FENCE_DIRS.iter().enumerate() {
+                        let (nb, nslot) = get_cell(lx as i32 + dx, ly as i32, lz as i32 + dz);
+                        if nslot != SLOT_NONE && connects_to_fence(reg.get_meta(nb)) {
+                            mask |= 1u8 << bit;
+                        }
+                    }
+                    mask
+                } else {
+                    0
+                };
 
                 let block_light = get_light(lx as i32, ly as i32, lz as i32, slot);
                 let bucket: &mut MeshBucket = match slot {
                     SLOT_MISMATCH_RED => &mut out.diff_red,
                     SLOT_ONLY_A_GRAY => &mut out.diff_gray_a,
                     SLOT_ONLY_B_GRAY => &mut out.diff_gray_b,
-                    _ => {
-                        if meta.is_translucent {
-                            &mut out.translucent
-                        } else if meta.is_alpha_cutout {
-                            &mut out.alpha_cutout
-                        } else {
-                            &mut out.opaque
-                        }
-                    }
+                    _ => non_cube_bucket(out, meta, opts.fast_leaves),
                 };
-
-                let bx = cx_off + lx as f32;
-                let by = wy as f32;
-                let bz = cz_off + lz as f32;
                 let state = reg.get_state(id);
-
-                match meta.shape {
-                    BlockShape::Slab => {
-                        let is_top = state.properties.get("half").is_some_and(|v| v == "top")
-                            || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
-                        let (y0, y1) = if is_top { (0.5, 1.0) } else { (0.0, 0.5) };
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx, by + y0, bz],
-                            [bx + 1.0, by + y1, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    BlockShape::Stairs => {
-                        let is_top = state.properties.get("half").is_some_and(|v| v == "top")
-                            || meta.legacy_id.is_some_and(|(_, d)| (d & 4) != 0);
-                        let facing = state
-                            .properties
-                            .get("facing")
-                            .map(|s| s.as_str())
-                            .unwrap_or("north");
-                        let (base_y0, base_y1, step_y0, step_y1) = if is_top {
-                            (0.5, 1.0, 0.0, 0.5)
-                        } else {
-                            (0.0, 0.5, 0.5, 1.0)
-                        };
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx, by + base_y0, bz],
-                            [bx + 1.0, by + base_y1, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                        let (sx0, sz0, sx1, sz1) = match facing {
-                            "east" => (0.5, 0.0, 1.0, 1.0),
-                            "west" => (0.0, 0.0, 0.5, 1.0),
-                            "south" => (0.0, 0.5, 1.0, 1.0),
-                            _ => (0.0, 0.0, 1.0, 0.5),
-                        };
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx + sx0, by + step_y0, bz + sz0],
-                            [bx + sx1, by + step_y1, bz + sz1],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    BlockShape::CrossPlant => {
-                        let col = shaded_color(meta, Face::Up, block_light, 255);
-                        let uv = TextureAtlas::tile_uv(meta.face_tiles[0]);
-                        bucket.push_quad(
-                            [
-                                [bx + 0.15, by + 1.0, bz + 0.15],
-                                [bx + 0.85, by + 1.0, bz + 0.85],
-                                [bx + 0.85, by, bz + 0.85],
-                                [bx + 0.15, by, bz + 0.15],
-                            ],
-                            uv,
-                            col,
-                        );
-                        bucket.push_quad(
-                            [
-                                [bx + 0.85, by + 1.0, bz + 0.15],
-                                [bx + 0.15, by + 1.0, bz + 0.85],
-                                [bx + 0.15, by, bz + 0.85],
-                                [bx + 0.85, by, bz + 0.15],
-                            ],
-                            uv,
-                            col,
-                        );
-                    }
-                    BlockShape::Torch => {
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx + 0.4375, by, bz + 0.4375],
-                            [bx + 0.5625, by + 0.625, bz + 0.5625],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    BlockShape::Fence | BlockShape::FenceGate => {
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx + 0.375, by, bz + 0.375],
-                            [bx + 0.625, by + 1.0, bz + 0.625],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    BlockShape::SnowLayer => {
-                        let layers = meta
-                            .legacy_id
-                            .map(|(_, d)| ((d & 7) + 1) as f32 / 8.0)
-                            .unwrap_or(0.125);
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx, by, bz],
-                            [bx + 1.0, by + layers, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    BlockShape::Carpet
-                    | BlockShape::Rail
-                    | BlockShape::Redstone
-                    | BlockShape::PressurePlate => {
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 0.0625, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                    _ => {
-                        // Doors, trapdoors, panes, beds, signs, buttons, etc.
-                        emit_box_all_faces_lit(
-                            block_light,
-                            [bx + 0.0625, by, bz + 0.0625],
-                            [bx + 0.9375, by + 0.875, bz + 0.9375],
-                            meta,
-                            bucket,
-                            255,
-                        );
-                    }
-                }
+                let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);
+                emit_non_cube_shape(world_pos, block_light, state, meta, bucket, fence_mask);
             }
         }
     }
@@ -931,7 +743,7 @@ fn blend_lod_diff_color(
     slot: u8,
     cmp: CompareConfig,
 ) -> ([u8; 4], bool) {
-    let s = cmp.overlay_strength.clamp(0.0, 1.0);
+    let [s, only_a_alpha, only_b_alpha, _] = cmp.shader_params();
     let mix_u8 = |a: f32, b: f32| -> u8 { (a * (1.0 - s) + b * s).clamp(0.0, 255.0) as u8 };
     let sh = shade.max(0.35);
     match slot {
@@ -945,7 +757,7 @@ fn blend_lod_diff_color(
             false,
         ),
         SLOT_ONLY_A_GRAY => {
-            let alpha = (cmp.only_a_alpha.clamp(0.25, 1.0) * 255.0) as u8;
+            let alpha = (only_a_alpha * 255.0) as u8;
             (
                 [
                     mix_u8(base[0] as f32, 87.0 * sh),
@@ -957,7 +769,7 @@ fn blend_lod_diff_color(
             )
         }
         SLOT_ONLY_B_GRAY => {
-            let alpha = (cmp.only_b_alpha.clamp(0.15, 1.0) * 255.0) as u8;
+            let alpha = (only_b_alpha * 255.0) as u8;
             (
                 [
                     mix_u8(base[0] as f32, 41.0 * sh),
@@ -986,10 +798,10 @@ pub fn mesh_lod_voxel_tile_compare(
     cmp: CompareConfig,
 ) -> (SectionMeshData, LodTileOccupancy) {
     if cmp.view_mode == CompareViewMode::OnlyWorldA {
-        return mesh_lod_voxel_tile(rx8, rz8, chunks_a, step, palette, min_y);
+        return mesh_lod_voxel_tile(rx8, rz8, chunks_a, step, palette, min_y, reg);
     }
     if cmp.view_mode == CompareViewMode::OnlyWorldB && cmp.block_offset == [0, 0, 0] {
-        return mesh_lod_voxel_tile(rx8, rz8, chunks_b, step, palette, min_y);
+        return mesh_lod_voxel_tile(rx8, rz8, chunks_b, step, palette, min_y, reg);
     }
 
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::LodVoxelMesh);
@@ -1092,15 +904,13 @@ pub fn mesh_lod_voxel_tile_compare(
             let rem = idx % (grid_xz * grid_xz);
             let gz = rem / grid_xz;
             let gx = rem % grid_xz;
-            occ.set_bit_public(gx, cy, gz);
+            occ.set_bit(gx, cy, gz);
         }
     }
 
-    let base_wx = (rx8 * 128) as f32;
-    let base_wz = (rz8 * 128) as f32;
-    let base_wy = min_y as f32;
-    let cell = s as f32;
     let quantize = step >= 4;
+    let only_a_solid = cmp.only_a_alpha >= 0.99;
+    let only_b_solid = cmp.only_b_alpha >= 0.99;
 
     let get_cell = |gx: isize, cy: isize, gz: isize| -> (BlockStateId, u8) {
         if gx < 0
@@ -1117,176 +927,43 @@ pub fn mesh_lod_voxel_tile_compare(
         }
     };
 
-    let only_a_solid = cmp.only_a_alpha >= 0.99;
-    let only_b_solid = cmp.only_b_alpha >= 0.99;
-
-    let face_entry = |id: BlockStateId,
-                      slot: u8,
-                      nb: BlockStateId,
-                      nslot: u8,
-                      face: Face,
-                      shade: f32|
-     -> Option<([u8; 4], bool)> {
-        if slot == SLOT_NONE || id == BlockStateId::AIR {
-            return None;
-        }
-        let vis = palette.get_with_reg(id, reg);
-        if nslot != SLOT_NONE && nb != BlockStateId::AIR {
-            let nvis = palette.get_with_reg(nb, reg);
-            let nb_solid_slot = matches!(nslot, SLOT_MATCH | SLOT_MISMATCH_RED)
-                || (nslot == SLOT_ONLY_A_GRAY && (only_a_solid || slot == SLOT_ONLY_A_GRAY))
-                || (nslot == SLOT_ONLY_B_GRAY && (only_b_solid || slot == SLOT_ONLY_B_GRAY));
-            if vis.is_opaque && nvis.is_opaque && nb_solid_slot {
+    emit_lod_voxel_faces(
+        grid_xz,
+        max_y_cells,
+        [(rx8 * 128) as f32, min_y as f32, (rz8 * 128) as f32],
+        s as f32,
+        &mut out,
+        |gx, cy, gz, dx, dy, dz, face, shade| {
+            let idx = (cy * grid_xz + gz) * grid_xz + gx;
+            let slot = resolved_slot[idx];
+            let id = resolved_id[idx];
+            if slot == SLOT_NONE || id == BlockStateId::AIR {
                 return None;
             }
-            if !vis.is_opaque && nslot == slot && (nvis.is_opaque || nb == id) {
-                return None;
-            }
-        }
-        let base_col = scale_rgb(vis.face_colors[face.index()], shade);
-        let (mut col, diff_trans) = blend_lod_diff_color(base_col, shade, slot, cmp);
-        if quantize {
-            col[0] &= 0xF8;
-            col[1] &= 0xF8;
-            col[2] &= 0xF8;
-        }
-        Some((col, vis.is_translucent || diff_trans))
-    };
-
-    // 1. Up & Down
-    let mut mask_xz: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * grid_xz];
-    for (face, dy, shade) in [(Face::Up, 1isize, 1.0f32), (Face::Down, -1isize, 0.50f32)] {
-        for cy in 0..max_y_cells {
-            let mut any = false;
-            for gz in 0..grid_xz {
-                let row_grid = (cy * grid_xz + gz) * grid_xz;
-                let row_mask = gz * grid_xz;
-                for gx in 0..grid_xz {
-                    let slot = resolved_slot[row_grid + gx];
-                    let entry = if slot != SLOT_NONE {
-                        let id = resolved_id[row_grid + gx];
-                        let (nb, nslot) = get_cell(gx as isize, cy as isize + dy, gz as isize);
-                        face_entry(id, slot, nb, nslot, face, shade)
-                    } else {
-                        None
-                    };
-                    if entry.is_some() {
-                        any = true;
-                    }
-                    mask_xz[row_mask + gx] = entry;
+            let vis = palette.get_with_reg(id, reg);
+            let (nb, nslot) = get_cell(gx as isize + dx, cy as isize + dy, gz as isize + dz);
+            if nslot != SLOT_NONE && nb != BlockStateId::AIR {
+                let nvis = palette.get_with_reg(nb, reg);
+                let nb_solid_slot = matches!(nslot, SLOT_MATCH | SLOT_MISMATCH_RED)
+                    || (nslot == SLOT_ONLY_A_GRAY && (only_a_solid || slot == SLOT_ONLY_A_GRAY))
+                    || (nslot == SLOT_ONLY_B_GRAY && (only_b_solid || slot == SLOT_ONLY_B_GRAY));
+                if vis.is_opaque && nvis.is_opaque && nb_solid_slot {
+                    return None;
+                }
+                if !vis.is_opaque && nslot == slot && (nvis.is_opaque || nb == id) {
+                    return None;
                 }
             }
-            if !any {
-                continue;
+            let base_col = scale_rgb(vis.face_colors[face.index()], shade);
+            let (mut col, diff_trans) = blend_lod_diff_color(base_col, shade, slot, cmp);
+            if quantize {
+                col[0] &= 0xF8;
+                col[1] &= 0xF8;
+                col[2] &= 0xF8;
             }
-            greedy_merge_2d(&mut mask_xz, grid_xz, grid_xz, |u0, v0, w, h, col, is_trans| {
-                let x0 = base_wx + (u0 as f32) * cell;
-                let x1 = base_wx + ((u0 + w) as f32) * cell;
-                let z0 = base_wz + (v0 as f32) * cell;
-                let z1 = base_wz + ((v0 + h) as f32) * cell;
-                let y0 = base_wy + (cy as f32) * cell;
-                let y1 = y0 + cell;
-                let bucket = if is_trans { &mut out.translucent } else { &mut out.opaque };
-                bucket.push_quad(
-                    unit_face_corners(face, [x0, y0, z0], [x1, y1, z1]),
-                    [0.0, 0.0, 0.0, 0.0],
-                    col,
-                );
-            });
-        }
-    }
-
-    // 2. East & West
-    let mut mask_zy: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * max_y_cells];
-    for (face, dx, shade, nudge) in [
-        (Face::East, 1isize, 0.68f32, [-0.05f32, 0.0f32]),
-        (Face::West, -1isize, 0.68f32, [0.05f32, 0.0f32]),
-    ] {
-        for gx in 0..grid_xz {
-            let mut any = false;
-            for cy in 0..max_y_cells {
-                let row_mask = cy * grid_xz;
-                for gz in 0..grid_xz {
-                    let idx = (cy * grid_xz + gz) * grid_xz + gx;
-                    let slot = resolved_slot[idx];
-                    let entry = if slot != SLOT_NONE {
-                        let id = resolved_id[idx];
-                        let (nb, nslot) = get_cell(gx as isize + dx, cy as isize, gz as isize);
-                        face_entry(id, slot, nb, nslot, face, shade)
-                    } else {
-                        None
-                    };
-                    if entry.is_some() {
-                        any = true;
-                    }
-                    mask_zy[row_mask + gz] = entry;
-                }
-            }
-            if !any {
-                continue;
-            }
-            greedy_merge_2d(&mut mask_zy, grid_xz, max_y_cells, |u0, v0, w, h, col, is_trans| {
-                let x0 = base_wx + (gx as f32) * cell;
-                let x1 = x0 + cell;
-                let z0 = base_wz + (u0 as f32) * cell;
-                let z1 = base_wz + ((u0 + w) as f32) * cell;
-                let y0 = base_wy + (v0 as f32) * cell;
-                let y1 = base_wy + ((v0 + h) as f32) * cell;
-                let bucket = if is_trans { &mut out.translucent } else { &mut out.opaque };
-                bucket.push_quad(
-                    unit_face_corners(face, [x0, y0, z0], [x1, y1, z1]),
-                    [nudge[0], nudge[1], nudge[0], nudge[1]],
-                    col,
-                );
-            });
-        }
-    }
-
-    // 3. South & North
-    let mut mask_xy: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * max_y_cells];
-    for (face, dz, shade, nudge) in [
-        (Face::South, 1isize, 0.80f32, [0.0f32, -0.05f32]),
-        (Face::North, -1isize, 0.80f32, [0.0f32, 0.05f32]),
-    ] {
-        for gz in 0..grid_xz {
-            let mut any = false;
-            for cy in 0..max_y_cells {
-                let row_mask = cy * grid_xz;
-                let row_grid = (cy * grid_xz + gz) * grid_xz;
-                for gx in 0..grid_xz {
-                    let slot = resolved_slot[row_grid + gx];
-                    let entry = if slot != SLOT_NONE {
-                        let id = resolved_id[row_grid + gx];
-                        let (nb, nslot) = get_cell(gx as isize, cy as isize, gz as isize + dz);
-                        face_entry(id, slot, nb, nslot, face, shade)
-                    } else {
-                        None
-                    };
-                    if entry.is_some() {
-                        any = true;
-                    }
-                    mask_xy[row_mask + gx] = entry;
-                }
-            }
-            if !any {
-                continue;
-            }
-            greedy_merge_2d(&mut mask_xy, grid_xz, max_y_cells, |u0, v0, w, h, col, is_trans| {
-                let x0 = base_wx + (u0 as f32) * cell;
-                let x1 = base_wx + ((u0 + w) as f32) * cell;
-                let y0 = base_wy + (v0 as f32) * cell;
-                let y1 = base_wy + ((v0 + h) as f32) * cell;
-                let z0 = base_wz + (gz as f32) * cell;
-                let z1 = z0 + cell;
-                let bucket = if is_trans { &mut out.translucent } else { &mut out.opaque };
-                bucket.push_quad(
-                    unit_face_corners(face, [x0, y0, z0], [x1, y1, z1]),
-                    [nudge[0], nudge[1], nudge[0], nudge[1]],
-                    col,
-                );
-            });
-        }
-    }
+            Some((col, vis.is_translucent || diff_trans))
+        },
+    );
 
     (out, occ)
 }
@@ -1306,10 +983,10 @@ pub fn mesh_lod_overhead_tile_compare(
     cmp: CompareConfig,
 ) -> SectionMeshData {
     if cmp.view_mode == CompareViewMode::OnlyWorldA {
-        return mesh_lod_overhead_tile(rx8, rz8, surfs_a, step, palette, min_y, max_y);
+        return mesh_lod_overhead_tile(rx8, rz8, surfs_a, step, palette, min_y, max_y, reg);
     }
     if cmp.view_mode == CompareViewMode::OnlyWorldB && cmp.block_offset == [0, 0, 0] {
-        return mesh_lod_overhead_tile(rx8, rz8, surfs_b, step, palette, min_y, max_y);
+        return mesh_lod_overhead_tile(rx8, rz8, surfs_b, step, palette, min_y, max_y, reg);
     }
 
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::LodSurfaceMesh);
@@ -1381,8 +1058,7 @@ pub fn mesh_lod_overhead_tile_compare(
     let (hb, bb, cb) = sample_grid(surfs_b, [off_x, off_y, off_z]);
 
     let total_h = (max_y - min_y).max(1) as f32;
-    let mut final_h = vec![i32::MIN; grid_n * grid_n];
-    let mut final_c = vec![[0u8; 4]; grid_n * grid_n];
+    let mut cells: Vec<Option<(i32, [u8; 4])>> = vec![None; grid_n * grid_n];
 
     for idx in 0..(grid_n * grid_n) {
         let a_ok = ha[idx] != i32::MIN;
@@ -1437,59 +1113,24 @@ pub fn mesh_lod_overhead_tile_compare(
         let shaded = scale_rgb(base_c, shade);
         let (mut col, _) = blend_lod_diff_color(shaded, shade, slot, cmp);
         col[3] = 255;
-        final_h[idx] = h;
-        final_c[idx] = col;
+        cells[idx] = Some((h, col));
     }
 
     let base_wx = (rx8 * 128) as f32;
     let base_wz = (rz8 * 128) as f32;
     let cell = step as f32;
-    let mut visited = vec![false; grid_n * grid_n];
-    for gz in 0..grid_n {
-        for gx in 0..grid_n {
-            let idx = gz * grid_n + gx;
-            if visited[idx] || final_h[idx] == i32::MIN {
-                continue;
-            }
-            let h = final_h[idx];
-            let c = final_c[idx];
-            let mut w = 1usize;
-            while gx + w < grid_n {
-                let nidx = gz * grid_n + (gx + w);
-                if visited[nidx] || final_h[nidx] != h || final_c[nidx] != c {
-                    break;
-                }
-                w += 1;
-            }
-            let mut d = 1usize;
-            'depth: while gz + d < grid_n {
-                let row_off = (gz + d) * grid_n + gx;
-                for ox in 0..w {
-                    let nidx = row_off + ox;
-                    if visited[nidx] || final_h[nidx] != h || final_c[nidx] != c {
-                        break 'depth;
-                    }
-                }
-                d += 1;
-            }
-            for oz in 0..d {
-                let row_off = (gz + oz) * grid_n + gx;
-                for ox in 0..w {
-                    visited[row_off + ox] = true;
-                }
-            }
-            let x0 = base_wx + (gx as f32) * cell;
-            let x1 = base_wx + ((gx + w) as f32) * cell;
-            let z0 = base_wz + (gz as f32) * cell;
-            let z1 = base_wz + ((gz + d) as f32) * cell;
-            let y1 = (h + 1) as f32;
-            out.opaque.push_quad(
-                unit_face_corners(Face::Up, [x0, y1 - 1.0, z0], [x1, y1, z1]),
-                [0.0, 0.0, 0.0, 0.0],
-                c,
-            );
-        }
-    }
+    greedy_merge_2d(&mut cells, grid_n, grid_n, |gx, gz, w, d, (h, c)| {
+        let x0 = base_wx + (gx as f32) * cell;
+        let x1 = base_wx + ((gx + w) as f32) * cell;
+        let z0 = base_wz + (gz as f32) * cell;
+        let z1 = base_wz + ((gz + d) as f32) * cell;
+        let y1 = (h + 1) as f32;
+        out.opaque.push_quad(
+            unit_face_corners(Face::Up, [x0, y1 - 1.0, z0], [x1, y1, z1]),
+            [0.0; 4],
+            c,
+        );
+    });
 
     out
 }

@@ -121,52 +121,64 @@ impl BrushMaskOptions {
         let rz = l / 2;
         let mut inside = Vec::new();
 
+        let half_x = if w % 2 == 0 { 0.5 } else { 0.0 };
+        let half_y = if h % 2 == 0 { 0.5 } else { 0.0 };
+        let half_z = if l % 2 == 0 { 0.5 } else { 0.0 };
+        let is_inside = |x: i32, y: i32, z: i32| -> bool {
+            x >= -rx
+                && x < w - rx
+                && y >= -ry
+                && y < h - ry
+                && z >= -rz
+                && z < l - rz
+                && self.contains_offset(x as f32 + half_x, y as f32 + half_y, z as f32 + half_z)
+        };
+
         for y in -ry..(h - ry) {
             for z in -rz..(l - rz) {
                 for x in -rx..(w - rx) {
-                    let fx = x as f32 + if w % 2 == 0 { 0.5 } else { 0.0 };
-                    let fy = y as f32 + if h % 2 == 0 { 0.5 } else { 0.0 };
-                    let fz = z as f32 + if l % 2 == 0 { 0.5 } else { 0.0 };
-                    if self.contains_offset(fx, fy, fz) {
-                        inside.push(IVec3::new(x, y, z));
+                    if !is_inside(x, y, z) {
+                        continue;
                     }
+                    if self.hollow
+                        && is_inside(x + 1, y, z)
+                        && is_inside(x - 1, y, z)
+                        && is_inside(x, y + 1, z)
+                        && is_inside(x, y - 1, z)
+                        && is_inside(x, y, z + 1)
+                        && is_inside(x, y, z - 1)
+                    {
+                        continue;
+                    }
+                    let p = IVec3::new(x, y, z);
+                    if self.noise_percent < 100 && (hash_pos(seed, p) % 100) >= self.noise_percent as u64 {
+                        continue;
+                    }
+                    inside.push(p);
                 }
             }
-        }
-
-        if self.hollow && inside.len() > 1 {
-            use std::collections::HashSet;
-            let set: HashSet<IVec3> = inside.iter().copied().collect();
-            inside.retain(|&p| {
-                !set.contains(&(p + IVec3::X))
-                    || !set.contains(&(p - IVec3::X))
-                    || !set.contains(&(p + IVec3::Y))
-                    || !set.contains(&(p - IVec3::Y))
-                    || !set.contains(&(p + IVec3::Z))
-                    || !set.contains(&(p - IVec3::Z))
-            });
-        }
-
-        if self.noise_percent < 100 {
-            let thresh = self.noise_percent as u64;
-            inside.retain(|p| {
-                let h = hash_pos(seed, *p) % 100;
-                h < thresh
-            });
         }
         inside
     }
 }
 
-fn hash_pos(seed: u64, p: IVec3) -> u64 {
+pub(crate) fn hash_pos(seed: u64, p: IVec3) -> u64 {
     let mut x = seed
         ^ (p.x as i64 as u64).wrapping_mul(0x9E3779B97F4A7C15)
         ^ (p.y as i64 as u64).wrapping_mul(0xBF58476D1CE4E5B9)
         ^ (p.z as i64 as u64).wrapping_mul(0x94D049BB133111EB);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58476D1CE4E5B9);
-    x ^= x >> 27;
-    x
+    x ^ (x >> 27)
+}
+
+pub(crate) fn record_box_chunks(ctx: &mut PluginContext<'_>, b: BoundingBox) {
+    for cp in b.iter_chunks() {
+        if ctx.world.chunk_exists(ctx.dim, cp) {
+            ctx.tx.record_chunk_if_needed(ctx.world, cp);
+        }
+    }
+    ctx.tx.expand_dirty_box(b);
 }
 
 pub trait BrushPlugin: Send + Sync {

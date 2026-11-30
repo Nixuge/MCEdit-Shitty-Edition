@@ -240,10 +240,6 @@ impl FileMenuEscapeBehavior {
 
 pub const DEFAULT_ACCENT_COLOR: [u8; 3] = [0xFC, 0xA0, 0x02]; // #fca002
 
-fn default_accent_color() -> [u8; 3] {
-    DEFAULT_ACCENT_COLOR
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -251,32 +247,23 @@ pub struct AppConfig {
     pub detail_distance: i32,
     pub camera_speed: f32,
     pub fov_deg: f32,
-    pub target_fps: u32,
     pub vram_limit_mb: usize,
     pub undo_limit: usize,
     pub max_copies: usize,
     pub fast_leaves: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
-    #[serde(default = "default_true")]
     pub show_barriers: bool,
     pub show_entities: bool,
     pub show_block_entities: bool,
-    #[serde(default = "default_true")]
     pub show_sign_text: bool,
-    #[serde(default = "default_true")]
     pub show_sign_commands: bool,
-    #[serde(default = "default_true")]
     pub show_entity_labels: bool,
-    #[serde(default = "default_true")]
     pub show_block_hud: bool,
     pub show_chunk_borders: bool,
-    pub show_terrain_populated: bool,
-    pub show_ceiling: bool,
     pub show_floor_grid: bool,
     pub black_skybox: bool,
     pub left_panel_style: PanelBackgroundStyle,
-    #[serde(default = "default_accent_color")]
     pub accent_color: [u8; 3],
     pub invalid_world_behavior: InvalidWorldBehavior,
     pub file_menu_escape_behavior: FileMenuEscapeBehavior,
@@ -304,7 +291,6 @@ impl Default for AppConfig {
             detail_distance: 12,
             camera_speed: 35.0,
             fov_deg: 70.0,
-            target_fps: 60,
             vram_limit_mb: 4096,
             undo_limit: 25,
             max_copies: 32,
@@ -319,8 +305,6 @@ impl Default for AppConfig {
             show_entity_labels: true,
             show_block_hud: true,
             show_chunk_borders: false,
-            show_terrain_populated: false,
-            show_ceiling: false,
             show_floor_grid: true,
             black_skybox: false,
             left_panel_style: PanelBackgroundStyle::BlurredGlass,
@@ -353,18 +337,40 @@ impl AppConfig {
             .unwrap_or_else(|| std::env::temp_dir().join("mcedit-traces"))
     }
 
+    pub fn binding_for(&self, action: KeyAction) -> &str {
+        self.keybinds
+            .get(&action)
+            .map(String::as_str)
+            .unwrap_or_else(|| action.default_binding())
+    }
+
     pub fn load() -> Self {
         let defaults = Self::default();
         let Some(path) = Self::config_path() else {
             return defaults;
         };
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(mut cfg) = toml::from_str::<Self>(&text)
-        {
-            for (action, bind) in defaults.keybinds {
-                cfg.keybinds.entry(action).or_insert(bind);
+        match fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(mut cfg) => {
+                    for (action, bind) in defaults.keybinds {
+                        cfg.keybinds.entry(action).or_insert(bind);
+                    }
+                    return cfg;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to parse config at {}: {e}; using defaults",
+                        path.display()
+                    );
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read config at {}: {e}; using defaults",
+                    path.display()
+                );
             }
-            return cfg;
         }
         defaults
     }
@@ -373,11 +379,24 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            tracing::warn!(
+                "Failed to create config directory {}: {e}",
+                parent.display()
+            );
+            return;
         }
-        if let Ok(text) = toml::to_string_pretty(self) {
-            let _ = fs::write(path, text);
+        match toml::to_string_pretty(self) {
+            Ok(text) => {
+                if let Err(e) = fs::write(&path, text) {
+                    tracing::warn!("Failed to write config at {}: {e}", path.display());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to serialize config: {e}");
+            }
         }
     }
 
@@ -400,6 +419,24 @@ impl AppConfig {
         p.is_dir().then_some(p)
     }
 
+    /// Process-cached `minecraft_saves_dir()` lookup for zero-syscall per-frame UI checks.
+    pub fn cached_minecraft_saves_dir() -> Option<&'static PathBuf> {
+        static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(Self::minecraft_saves_dir).as_ref()
+    }
+
+    /// Process-cached user home directory for zero-syscall per-frame UI checks.
+    pub fn cached_home_dir() -> Option<&'static PathBuf> {
+        static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                directories::BaseDirs::new()
+                    .map(|b| b.home_dir().to_path_buf())
+                    .filter(|p| p.is_dir())
+            })
+            .as_ref()
+    }
+
     /// Resolves the initial folder for the main-menu browser:
     /// uses `last_browser_dir` if it still exists, otherwise Minecraft `saves`, home, or cwd.
     pub fn resolve_browser_dir(&self) -> PathBuf {
@@ -418,10 +455,6 @@ impl AppConfig {
         }
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[cfg(test)]

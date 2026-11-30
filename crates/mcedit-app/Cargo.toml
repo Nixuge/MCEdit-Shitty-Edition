@@ -14,7 +14,6 @@ path = "src/bin/mcedit_profile.rs"
 
 [dependencies]
 ahash.workspace = true
-arboard.workspace = true
 directories.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
@@ -26,19 +25,20 @@ mcedit-formats = { path = "../mcedit-formats" }
 mcedit-nbt = { path = "../mcedit-nbt" }
 mcedit-plugins = { path = "../mcedit-plugins" }
 mcedit-render = { path = "../mcedit-render" }
-muda.workspace = true
 parking_lot.workspace = true
 pollster.workspace = true
 rayon.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"

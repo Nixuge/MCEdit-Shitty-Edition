@@ -1,7 +1,6 @@
 use crate::block::BlockStateId;
 use serde::{Deserialize, Serialize};
 
-pub const SECTION_SIZE: usize = 16;
 pub const SECTION_VOLUME: usize = 4096;
 pub const LIGHT_BYTES: usize = 2048;
 
@@ -42,11 +41,11 @@ impl ChunkSection {
         self.palette.get(p_idx).copied().unwrap_or(BlockStateId::AIR)
     }
 
-    pub fn set_block(&mut self, x: usize, y: usize, z: usize, block: BlockStateId) {
+    pub fn set_block(&mut self, x: usize, y: usize, z: usize, block: BlockStateId) -> bool {
         let cell = Self::index(x, y, z);
         let old_id = self.palette[self.indices[cell] as usize];
         if old_id == block {
-            return;
+            return false;
         }
         if old_id == BlockStateId::AIR && block != BlockStateId::AIR {
             self.non_air_count = self.non_air_count.saturating_add(1);
@@ -62,6 +61,7 @@ impl ChunkSection {
             idx
         };
         self.indices[cell] = pal_idx;
+        true
     }
 
     pub fn compact_palette(&mut self) {

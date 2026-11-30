@@ -3,7 +3,7 @@ use crate::tools::ToolId;
 use egui::Ui;
 use glam::{DVec3, IVec3, Vec3};
 use mcedit_core::{BlockStateId, DimensionId, PlayerData, UndoEntry, UndoKind};
-use mcedit_nbt::{NbtCompound, NbtTag};
+use mcedit_nbt::NbtCompound;
 
 #[derive(Default)]
 pub struct PlayerToolState {
@@ -69,7 +69,10 @@ pub fn handle_spawn_move_click(editor: &mut EditorState, block_pos: IVec3) {
     w.undo_stack.push(UndoEntry {
         label: "Move World Spawn".into(),
         dirty_box: None,
-        kind: UndoKind::Metadata { before, after },
+        kind: UndoKind::Metadata {
+            before: Box::new(before),
+            after: Box::new(after),
+        },
     });
     editor.set_toast(format!("Moved Spawn to ({}, {}, {}).", target.x, target.y, target.z));
 }
@@ -81,6 +84,8 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
     let Some(w) = &mut editor.world else {
         return;
     };
+
+    let mut goto_pos: Option<Vec3> = None;
 
     if w.players.is_empty() {
         ui.label("No players found in world.");
@@ -109,7 +114,7 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
 
         ui.horizontal(|ui| {
             if ui.button("Goto Player").clicked() {
-                editor.camera.pos = Vec3::new(p_pos.x as f32, p_pos.y as f32 + 2.0, p_pos.z as f32);
+                goto_pos = Some(Vec3::new(p_pos.x as f32, p_pos.y as f32 + 2.0, p_pos.z as f32));
             }
             if ui.button("Align to Camera").clicked() {
                 let before = w.players.clone();
@@ -180,7 +185,6 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
                 dirty: true,
             };
             new_p.sync_to_nbt();
-            if let Some(NbtTag::Int(_)) = new_p.raw_nbt.get("Dimension") {}
             w.players.push(new_p);
             let after = w.players.clone();
             w.undo_stack.push(UndoEntry {
@@ -192,18 +196,29 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
         }
     });
     ui.small("Click in 3D view to move selected player.");
+    if let Some(pos) = goto_pos {
+        editor.teleport_camera_to(pos);
+    }
 }
 
 pub fn draw_spawn_panel(ui: &mut Ui, editor: &mut EditorState) {
     ui.heading("World Spawn Tool");
     ui.separator();
 
+    let mut goto_pos: Option<Vec3> = None;
     if let Some(w) = &editor.world {
         let sp = w.metadata.spawn_pos;
         ui.label(format!("Spawn: ({}, {}, {})", sp.x, sp.y, sp.z));
         if ui.button("Teleport Camera to Spawn").clicked() {
-            editor.camera.pos = Vec3::new(sp.x as f32 + 0.5, sp.y as f32 + 6.0, sp.z as f32 + 0.5);
+            goto_pos = Some(Vec3::new(
+                sp.x as f32 + 0.5,
+                sp.y as f32 + 6.0,
+                sp.z as f32 + 0.5,
+            ));
         }
+    }
+    if let Some(pos) = goto_pos {
+        editor.teleport_camera_to(pos);
     }
     ui.checkbox(&mut editor.player.verify_safe_spawn, "Auto-find Safe Y");
     ui.small("Click in Overworld 3D view to move World Spawn.");

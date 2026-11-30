@@ -77,30 +77,32 @@ pub fn commit_clone(editor: &mut EditorState, renderer: &mut WorldRenderer) {
     ) else {
         return;
     };
-    let scaled = if (editor.clone.scale_factor - 1.0).abs() > 0.01 {
-        rescale_volume(vol, editor.clone.scale_factor)
+    let rescaled;
+    let vol_ref: &SchematicVolume = if (editor.clone.scale_factor - 1.0).abs() > 0.01 {
+        rescaled = rescale_volume(vol, editor.clone.scale_factor);
+        &rescaled
     } else {
-        vol.clone()
+        vol
     };
 
     let Some(w) = &mut editor.world else {
         return;
     };
     let dim = w.active_dim;
-    let mut tx = EditTransaction::new("Clone / Paste", dim, None);
     let repeat = editor.clone.repeat_count.clamp(1, 64);
-    for i in 0..repeat {
-        let offset = origin + IVec3::new(i * scaled.size.x as i32, 0, 0);
-        paste_volume(w, dim, &scaled, offset, &editor.clone.copy_options, &mut tx);
-    }
     let dirty_box = mcedit_core::BoundingBox::from_origin_size(
         origin,
         IVec3::new(
-            scaled.size.x as i32 * repeat,
-            scaled.size.y as i32,
-            scaled.size.z as i32,
+            vol_ref.size.x as i32 * repeat,
+            vol_ref.size.y as i32,
+            vol_ref.size.z as i32,
         ),
     );
+    let mut tx = EditTransaction::new("Clone / Paste", dim, Some(dirty_box));
+    for i in 0..repeat {
+        let offset = origin + IVec3::new(i * vol_ref.size.x as i32, 0, 0);
+        paste_volume(w, dim, vol_ref, offset, &editor.clone.copy_options, &mut tx);
+    }
     tx.commit(w);
     editor.invalidate_box(dirty_box, renderer);
     editor.set_toast("Placed cloned blocks.");

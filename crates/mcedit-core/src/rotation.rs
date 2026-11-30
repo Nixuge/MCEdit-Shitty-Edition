@@ -245,6 +245,8 @@ pub fn transform_volume(
     };
 
     let mut out = SchematicVolume::new(new_size);
+    let mut state_cache: ahash::AHashMap<crate::block::BlockStateId, crate::block::BlockStateId> =
+        ahash::AHashMap::new();
 
     for y in 0..h {
         for z in 0..l {
@@ -252,21 +254,20 @@ pub fn transform_volume(
                 let src_id = vol.get_block(x, y, z);
                 let dst_id = if blocks_only || src_id == crate::block::BlockStateId::AIR {
                     src_id
+                } else if let Some(&cached) = state_cache.get(&src_id) {
+                    cached
                 } else {
                     let st = registry.get_state(src_id).clone();
                     let transformed = transform_block_state(&st, op);
-                    registry.intern(transformed)
+                    let interned = registry.intern(transformed);
+                    state_cache.insert(src_id, interned);
+                    interned
                 };
 
-                let (nx, ny, nz) = match op {
-                    TransformOp::RotateCW => (l - 1 - z, y, x),
-                    TransformOp::RotateCCW => (z, y, w - 1 - x),
-                    TransformOp::Roll => (y, w - 1 - x, z),
-                    TransformOp::FlipX => (w - 1 - x, y, z),
-                    TransformOp::FlipY => (x, h - 1 - y, z),
-                    TransformOp::FlipZ => (x, y, l - 1 - z),
-                };
-                out.set_block(nx, ny, nz, dst_id);
+                let (nx, ny, nz) = transform_coord(
+                    x as i32, y as i32, z as i32, w as i32, h as i32, l as i32, op,
+                );
+                out.set_block(nx as u32, ny as u32, nz as u32, dst_id);
             }
         }
     }

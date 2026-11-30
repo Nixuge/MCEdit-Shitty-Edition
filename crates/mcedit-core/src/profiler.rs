@@ -305,15 +305,15 @@ pub fn trace_stop_and_write(path: &Path) -> std::io::Result<usize> {
     Ok(events.len())
 }
 
-fn json_escape(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            c if (c as u32) < 0x20 => vec![' '],
-            c => vec![c],
-        })
-        .collect()
+fn push_json_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
 }
 
 fn chrome_trace_json(events: &[TraceEvent], names: &[(u32, String)]) -> String {
@@ -327,9 +327,10 @@ fn chrome_trace_json(events: &[TraceEvent], names: &[(u32, String)]) -> String {
         first = false;
         let _ = write!(
             out,
-            "{{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":{tid},\"args\":{{\"name\":\"{}\"}}}}",
-            json_escape(name)
+            "{{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":{tid},\"args\":{{\"name\":\""
         );
+        push_json_escaped(&mut out, name);
+        out.push_str("\"}}");
     }
     for e in events {
         if !first {
@@ -339,7 +340,7 @@ fn chrome_trace_json(events: &[TraceEvent], names: &[(u32, String)]) -> String {
         let _ = write!(
             out,
             "{{\"name\":\"{}\",\"cat\":\"mcedit\",\"ph\":\"X\",\"pid\":1,\"tid\":{},\"ts\":{},\"dur\":{}}}",
-            json_escape(e.stage.label()),
+            e.stage.label(),
             e.tid,
             e.start_us,
             e.dur_us

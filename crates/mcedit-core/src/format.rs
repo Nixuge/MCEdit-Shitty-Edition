@@ -191,62 +191,9 @@ impl LodChunkVoxels {
                     let lz0 = cz * s;
                     for cx in 0..xz_cells {
                         let lx0 = cx * s;
-                        let mut chosen = BlockStateId::AIR;
-                        let mut best_other = BlockStateId::AIR;
-                        let mut best_other_prio = 0u8;
-
-                        // Scan top-down layer by layer within the sub-cube so surface blocks
-                        // (e.g. grass over dirt, OR water at Y=62 over a riverbed/seabed at Y=60..61)
-                        // win over blocks directly beneath them in the same downsampled cell.
-                        for dy in (0..s).rev() {
-                            let ly = ly0 + dy;
-                            let mut layer_opaque = BlockStateId::AIR;
-                            let mut layer_opaque_count = 0u16;
-                            let mut layer_liquid = BlockStateId::AIR;
-                            let mut layer_liquid_count = 0u16;
-                            for dz in 0..s {
-                                let lz = lz0 + dz;
-                                for dx in 0..s {
-                                    let b = sec.get_block(lx0 + dx, ly, lz);
-                                    if b == BlockStateId::AIR {
-                                        continue;
-                                    }
-                                    let meta = reg.get_meta(b);
-                                    if meta.is_air || (hide_barriers && meta.is_barrier) {
-                                        continue;
-                                    }
-                                    if meta.is_full_opaque_cube {
-                                        if layer_opaque == BlockStateId::AIR {
-                                            layer_opaque = b;
-                                        }
-                                        layer_opaque_count += 1;
-                                    } else if meta.is_liquid {
-                                        if layer_liquid == BlockStateId::AIR {
-                                            layer_liquid = b;
-                                        }
-                                        layer_liquid_count += 1;
-                                    } else {
-                                        let prio = lod_non_opaque_priority(meta);
-                                        if prio > best_other_prio {
-                                            best_other = b;
-                                            best_other_prio = prio;
-                                        }
-                                    }
-                                }
-                            }
-                            if layer_opaque_count > 0 || layer_liquid_count > 0 {
-                                chosen = if layer_liquid_count > layer_opaque_count {
-                                    layer_liquid
-                                } else {
-                                    layer_opaque
-                                };
-                                break;
-                            }
-                        }
-
-                        if chosen == BlockStateId::AIR {
-                            chosen = best_other;
-                        }
+                        let chosen = vote_lod_subcube(s, reg, hide_barriers, |dx, dy, dz| {
+                            sec.get_block(lx0 + dx, ly0 + dy, lz0 + dz)
+                        });
                         if chosen != BlockStateId::AIR {
                             let vis_id = reg
                                 .get_meta(chosen)
@@ -277,77 +224,23 @@ impl LodChunkVoxels {
                 continue;
             }
             let base_wy = sy * 16;
-            if base_wy < min_y || base_wy >= max_y {
+            if base_wy + 16 <= min_y || base_wy >= max_y {
                 continue;
             }
-            let base_cy = ((base_wy - min_y) as usize) / s;
-            for lcy in 0..sub_y_per_sec {
-                let cy = base_cy + lcy;
-                let y0 = lcy * s;
-                let y1 = y0 + s;
+            let base_cy = ((base_wy - min_y) / (step as i32)) as usize;
+            for scy in 0..sub_y_per_sec {
+                let cy = base_cy + scy;
+                if cy >= out.y_cells {
+                    continue;
+                }
+                let ly0 = scy * s;
                 for cz in 0..out.xz_cells {
-                    let z0 = cz * s;
-                    let z1 = z0 + s;
+                    let lz0 = cz * s;
                     for cx in 0..out.xz_cells {
-                        let x0 = cx * s;
-                        let x1 = x0 + s;
-                        let mut best_opaque = BlockStateId::AIR;
-                        let mut best_opaque_y = 0usize;
-                        let mut best_non_opaque = BlockStateId::AIR;
-                        let mut best_non_opaque_prio = 0u8;
-                        let mut best_non_opaque_y = 0usize;
-                        for ly in (y0..y1).rev() {
-                            let y_off = ly << 8;
-                            for lz in z0..z1 {
-                                let yz_off = y_off | (lz << 4);
-                                for lx in x0..x1 {
-                                    let pidx = sec.indices[yz_off | lx] as usize;
-                                    if pidx == 0 {
-                                        continue;
-                                    }
-                                    let b = sec
-                                        .palette
-                                        .get(pidx)
-                                        .copied()
-                                        .unwrap_or(BlockStateId::AIR);
-                                    if b == BlockStateId::AIR {
-                                        continue;
-                                    }
-                                    let meta = reg.get_meta(b);
-                                    if meta.is_air || (hide_barriers && meta.is_barrier) {
-                                        continue;
-                                    }
-                                    if meta.is_full_opaque_cube {
-                                        if best_opaque == BlockStateId::AIR {
-                                            best_opaque = b;
-                                            best_opaque_y = ly;
-                                        }
-                                    } else {
-                                        let prio = lod_non_opaque_priority(meta);
-                                        if prio > best_non_opaque_prio
-                                            || (prio == best_non_opaque_prio
-                                                && ly > best_non_opaque_y)
-                                        {
-                                            best_non_opaque = b;
-                                            best_non_opaque_prio = prio;
-                                            best_non_opaque_y = ly;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let chosen = if best_opaque != BlockStateId::AIR {
-                            if best_non_opaque != BlockStateId::AIR
-                                && best_non_opaque_prio >= 4
-                                && best_non_opaque_y > best_opaque_y
-                            {
-                                best_non_opaque
-                            } else {
-                                best_opaque
-                            }
-                        } else {
-                            best_non_opaque
-                        };
+                        let lx0 = cx * s;
+                        let chosen = vote_lod_subcube(s, reg, hide_barriers, |dx, dy, dz| {
+                            sec.get_block(lx0 + dx, ly0 + dy, lz0 + dz)
+                        });
                         if chosen != BlockStateId::AIR {
                             out.set_cell(cx, cy, cz, chosen);
                         }
@@ -357,6 +250,64 @@ impl LodChunkVoxels {
         }
         out
     }
+}
+
+/// Top-down layer-by-layer representative block vote over an `s x s x s` LOD sub-cube.
+/// Surface blocks (e.g. grass over dirt, or shallow water over seabed) win over blocks
+/// beneath them in the same downsampled cell.
+#[inline(always)]
+pub fn vote_lod_subcube(
+    s: usize,
+    reg: &BlockRegistry,
+    hide_barriers: bool,
+    mut sample: impl FnMut(usize, usize, usize) -> BlockStateId,
+) -> BlockStateId {
+    let mut best_other = BlockStateId::AIR;
+    let mut best_other_prio = 0u8;
+
+    for dy in (0..s).rev() {
+        let mut layer_opaque = BlockStateId::AIR;
+        let mut layer_opaque_count = 0u16;
+        let mut layer_liquid = BlockStateId::AIR;
+        let mut layer_liquid_count = 0u16;
+        for dz in 0..s {
+            for dx in 0..s {
+                let b = sample(dx, dy, dz);
+                if b == BlockStateId::AIR {
+                    continue;
+                }
+                let meta = reg.get_meta(b);
+                if meta.is_air || (hide_barriers && meta.is_barrier) {
+                    continue;
+                }
+                if meta.is_full_opaque_cube {
+                    if layer_opaque == BlockStateId::AIR {
+                        layer_opaque = b;
+                    }
+                    layer_opaque_count += 1;
+                } else if meta.is_liquid {
+                    if layer_liquid == BlockStateId::AIR {
+                        layer_liquid = b;
+                    }
+                    layer_liquid_count += 1;
+                } else {
+                    let prio = lod_non_opaque_priority(meta);
+                    if prio > best_other_prio {
+                        best_other = b;
+                        best_other_prio = prio;
+                    }
+                }
+            }
+        }
+        if layer_opaque_count > 0 || layer_liquid_count > 0 {
+            return if layer_liquid_count > layer_opaque_count {
+                layer_liquid
+            } else {
+                layer_opaque
+            };
+        }
+    }
+    best_other
 }
 
 #[inline]

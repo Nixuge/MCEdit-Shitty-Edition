@@ -1,4 +1,5 @@
 use crate::editor::EditorState;
+use crate::ui::{prettify_identifier, truncate_chars};
 use egui::{Color32, Context, FontId, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
 use mcedit_core::{BlockMeta, BlockShape, BlockState, BlockStateId, ChunkPos, Face};
 use mcedit_nbt::NbtCompound;
@@ -212,13 +213,16 @@ pub fn format_block_hud_info(
     let properties_line = if state.properties.is_empty() {
         None
     } else {
-        let joined = state
-            .properties
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(truncate_chars(&joined, 60))
+        let mut joined = String::new();
+        for (i, (k, v)) in state.properties.iter().enumerate() {
+            if i > 0 {
+                joined.push_str(", ");
+            }
+            joined.push_str(k);
+            joined.push('=');
+            joined.push_str(v);
+        }
+        Some(truncate_chars(&joined, 60).into_owned())
     };
 
     let mod_name = if namespace.eq_ignore_ascii_case("minecraft") {
@@ -290,32 +294,6 @@ fn extract_block_entity_summary(be: &NbtCompound) -> Option<String> {
         }
     }
     None
-}
-
-fn prettify_identifier(s: &str) -> String {
-    s.split('_')
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut out = first.to_uppercase().to_string();
-                    out.push_str(chars.as_str());
-                    out
-                }
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() > max_chars {
-        s.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
-    } else {
-        s.to_string()
-    }
 }
 
 #[cfg(test)]

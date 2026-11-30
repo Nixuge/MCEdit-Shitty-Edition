@@ -169,7 +169,7 @@ impl RegionFile {
         let mut compressed = vec![0u8; payload_len - 1];
         self.read_exact_at_offset((byte_offset + 5) as u64, &mut compressed)?;
 
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(payload_len.saturating_mul(4));
         match comp_type {
             COMPRESSION_GZIP => {
                 let mut dec = GzDecoder::new(&compressed[..]);
@@ -228,8 +228,8 @@ impl RegionFile {
         file.write_all(&compressed)?;
         let pad = sectors_needed * SECTOR_BYTES - total_payload;
         if pad > 0 {
-            let zeros = vec![0u8; pad];
-            file.write_all(&zeros)?;
+            static ZERO_SECTOR: [u8; SECTOR_BYTES] = [0u8; SECTOR_BYTES];
+            file.write_all(&ZERO_SECTOR[..pad])?;
         }
 
         let new_off = ((new_sector as u32) << 8) | (sectors_needed as u32);
@@ -277,8 +277,7 @@ impl RegionFile {
             ..Default::default()
         };
         let rf = Self::open_or_create(path)?;
-        let file_bytes = fs::read(path)?;
-        let total_sectors = file_bytes.len() / SECTOR_BYTES;
+        let total_sectors = rf.file_len / SECTOR_BYTES;
 
         // Check for overlaps or OOB
         let mut owner: Vec<Option<usize>> = vec![None; total_sectors.max(HEADER_SECTORS)];

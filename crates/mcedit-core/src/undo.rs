@@ -144,20 +144,28 @@ pub struct ChunkDelta {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum UndoKind {
     Chunks {
         dim: DimensionId,
         deltas: Vec<ChunkDelta>,
     },
     Metadata {
-        before: WorldMetadata,
-        after: WorldMetadata,
+        before: Box<WorldMetadata>,
+        after: Box<WorldMetadata>,
     },
     Players {
         before: Vec<PlayerData>,
         after: Vec<PlayerData>,
     },
+}
+
+/// Lightweight summary returned by `World::undo` / `World::redo` (avoids deep-cloning `UndoEntry`).
+#[derive(Debug, Clone)]
+pub struct UndoAction {
+    pub label: String,
+    pub dirty_box: Option<BoundingBox>,
+    /// Affected chunks when a chunk-level undo has no `dirty_box`; `None` for metadata/player-only undos.
+    pub dirty_chunks: Option<(DimensionId, Vec<ChunkPos>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,14 +232,6 @@ impl UndoStack {
         self.saved_cursor = Some(self.cursor);
     }
 
-    pub fn peek_undo_label(&self) -> Option<&str> {
-        self.cursor.checked_sub(1).map(|i| self.entries[i].label.as_str())
-    }
-
-    pub fn peek_redo_label(&self) -> Option<&str> {
-        self.entries.get(self.cursor).map(|e| e.label.as_str())
-    }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -242,35 +242,37 @@ impl UndoStack {
 }
 
 impl World {
-    pub fn undo(&mut self) -> Option<UndoEntry> {
+    pub fn undo(&mut self) -> Option<UndoAction> {
         if !self.undo_stack.can_undo() {
             return None;
         }
         self.undo_stack.cursor -= 1;
-        let entry = self.undo_stack.entries[self.undo_stack.cursor].clone();
-        self.apply_undo_entry(&entry, true);
-        Some(entry)
+        let idx = self.undo_stack.cursor;
+        Some(self.apply_undo_at(idx, true))
     }
 
-    pub fn redo(&mut self) -> Option<UndoEntry> {
+    pub fn redo(&mut self) -> Option<UndoAction> {
         if !self.undo_stack.can_redo() {
             return None;
         }
-        let entry = self.undo_stack.entries[self.undo_stack.cursor].clone();
+        let idx = self.undo_stack.cursor;
         self.undo_stack.cursor += 1;
-        self.apply_undo_entry(&entry, false);
-        Some(entry)
+        Some(self.apply_undo_at(idx, false))
     }
 
-    fn apply_undo_entry(&mut self, entry: &UndoEntry, reverse: bool) {
-        match &entry.kind {
+    fn apply_undo_at(&mut self, idx: usize, reverse: bool) -> UndoAction {
+        let entry = &self.undo_stack.entries[idx];
+        let label = entry.label.clone();
+        let dirty_box = entry.dirty_box;
+        let dirty_chunks = match &entry.kind {
             UndoKind::Chunks { dim, deltas } => {
                 let mut reg = self.registry.write();
                 for d in deltas {
                     let target = if reverse { &d.before } else { &d.after };
                     match target {
                         Some(snap) => {
-                            let chunk = snap.to_chunk(&mut reg);
+                            let mut chunk = snap.to_chunk(&mut reg);
+                            chunk.needs_lighting = true;
                             self.dirty_chunks.insert((*dim, d.pos), Some(chunk));
                             self.known_chunks.entry(*dim).or_default().insert(d.pos);
                         }
@@ -279,17 +281,33 @@ impl World {
                         }
                     }
                 }
+                if dirty_box.is_none() {
+                    Some((*dim, deltas.iter().map(|d| d.pos).collect()))
+                } else {
+                    None
+                }
             }
             UndoKind::Metadata { before, after } => {
-                self.metadata = if reverse { before.clone() } else { after.clone() };
+                self.metadata = if reverse {
+                    (**before).clone()
+                } else {
+                    (**after).clone()
+                };
                 self.metadata_dirty = true;
+                None
             }
             UndoKind::Players { before, after } => {
                 self.players = if reverse { before.clone() } else { after.clone() };
                 for p in &mut self.players {
                     p.dirty = true;
                 }
+                None
             }
+        };
+        UndoAction {
+            label,
+            dirty_box,
+            dirty_chunks,
         }
     }
 }
@@ -317,13 +335,14 @@ impl EditTransaction {
             return;
         }
         let reg_arc = world.registry.clone();
-        let snap = match world.get_chunk(self.dim, pos) {
-            Ok(Some(c)) => {
-                let reg = reg_arc.read();
-                Some(ChunkSnapshot::from_chunk(c, &reg))
-            }
-            _ => None,
+        // Do NOT record `None` on transient I/O errors, or Undo would delete the chunk.
+        let Ok(opt_chunk) = world.get_chunk(self.dim, pos) else {
+            return;
         };
+        let snap = opt_chunk.map(|c| {
+            let reg = reg_arc.read();
+            ChunkSnapshot::from_chunk(c, &reg)
+        });
         self.before_chunks.insert(pos, snap);
     }
 
@@ -341,13 +360,13 @@ impl EditTransaction {
         let reg_arc = world.registry.clone();
         let mut deltas = Vec::with_capacity(self.before_chunks.len());
         for (pos, before) in self.before_chunks {
-            let after = match world.get_chunk(self.dim, pos) {
-                Ok(Some(c)) => {
-                    let reg = reg_arc.read();
-                    Some(ChunkSnapshot::from_chunk(c, &reg))
-                }
-                _ => None,
+            let Ok(opt_chunk) = world.get_chunk(self.dim, pos) else {
+                continue;
             };
+            let after = opt_chunk.map(|c| {
+                let reg = reg_arc.read();
+                ChunkSnapshot::from_chunk(c, &reg)
+            });
             deltas.push(ChunkDelta { pos, before, after });
         }
         world.undo_stack.push(UndoEntry {

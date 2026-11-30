@@ -76,9 +76,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             }
         }
         tx.commit(w);
-        for cp in targets {
-            editor.invalidate_chunk(cp, renderer);
-        }
+        editor.invalidate_chunks_with_neighbors(&targets, renderer);
         editor.set_toast(format!("Created {created} flatland chunks."));
     }
 
@@ -133,9 +131,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             }
         }
         tx.commit(w);
-        for cp in targets {
-            editor.invalidate_chunk(cp, renderer);
-        }
+        editor.invalidate_chunks_with_neighbors(&targets, renderer);
         editor.set_toast("Marked selected chunks for deletion.");
     }
 
@@ -152,24 +148,48 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             "Delete ALL chunks outside selection?",
         );
         ui.horizontal(|ui| {
-            if ui.button("Confirm Prune").clicked()
-                && let Some(w) = &mut editor.world
+            if ui
+                .add_enabled(!editor.jobs.is_busy(), egui::Button::new("Confirm Prune"))
+                .clicked()
+                && let Some(world) = editor.world.take()
             {
-                let dim = w.active_dim;
-                let all = w.list_chunks(dim);
-                let mut tx = EditTransaction::new("Prune Chunks", dim, None);
-                let mut count = 0usize;
-                for cp in all {
-                    if !editor.selected_chunks.contains(&cp) {
-                        tx.record_chunk_if_needed(w, cp);
-                        w.mark_chunk_deleted(dim, cp);
-                        count += 1;
-                    }
-                }
-                tx.commit(w);
-                editor.invalidate_all_meshes(renderer);
+                let keep = editor.selected_chunks.clone();
                 editor.chunk.confirm_prune = false;
-                editor.set_toast(format!("Pruned {count} chunks."));
+                editor.jobs.spawn_world_job(
+                    "Pruning Unselected Chunks",
+                    world,
+                    move |mut w, prog| {
+                        let dim = w.active_dim;
+                        let all = w.list_chunks(dim);
+                        let total = all.len().max(1) as u64;
+                        let mut tx = EditTransaction::new("Prune Chunks", dim, None);
+                        let mut count = 0usize;
+                        for (idx, cp) in all.into_iter().enumerate() {
+                            if prog.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            if idx % 256 == 0 {
+                                prog.set(
+                                    idx as u64,
+                                    total,
+                                    format!("Pruning chunks ({count} marked)..."),
+                                );
+                            }
+                            if !keep.contains(&cp) {
+                                tx.record_chunk_if_needed(&mut w, cp);
+                                w.mark_chunk_deleted(dim, cp);
+                                count += 1;
+                            }
+                        }
+                        tx.commit(&mut w);
+                        JobOutcome::WorldUpdated {
+                            world: w,
+                            status: format!("Pruned {count} chunks."),
+                            invalidate_all: true,
+                            dirty_box: None,
+                        }
+                    },
+                );
             }
             if ui.button("Cancel").clicked() {
                 editor.chunk.confirm_prune = false;

@@ -44,9 +44,7 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &WorldRenderer) {
                     .enumerate()
                     .map(|(i, f)| Pos2::new(rect.left() + i as f32 * dx, y_of(f.total_ms)))
                     .collect();
-                for w in pts.windows(2) {
-                    painter.line_segment([w[0], w[1]], Stroke::new(1.5, Color32::LIGHT_GREEN));
-                }
+                painter.add(egui::Shape::line(pts, Stroke::new(1.5, Color32::LIGHT_GREEN)));
             }
 
             if !frames.is_empty() {

@@ -135,10 +135,17 @@ impl<'a> NbtReader<'a> {
                     return Err(NbtError::NegativeLength(len));
                 }
                 let count = len as usize;
-                let mut out = Vec::with_capacity(count);
-                for _ in 0..count {
-                    out.push(self.read_i32()?);
-                }
+                let byte_len = count.checked_mul(4).ok_or(NbtError::UnexpectedEof)?;
+                let raw = self.read_bytes(byte_len)?;
+                let out = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&arr| match self.endian {
+                        Endianness::Big => i32::from_be_bytes(arr),
+                        Endianness::Little => i32::from_le_bytes(arr),
+                    })
+                    .collect();
                 Ok(NbtTag::IntArray(out))
             }
             tag_id::LONG_ARRAY => {
@@ -147,10 +154,17 @@ impl<'a> NbtReader<'a> {
                     return Err(NbtError::NegativeLength(len));
                 }
                 let count = len as usize;
-                let mut out = Vec::with_capacity(count);
-                for _ in 0..count {
-                    out.push(self.read_i64()?);
-                }
+                let byte_len = count.checked_mul(8).ok_or(NbtError::UnexpectedEof)?;
+                let raw = self.read_bytes(byte_len)?;
+                let out = raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&arr| match self.endian {
+                        Endianness::Big => i64::from_be_bytes(arr),
+                        Endianness::Little => i64::from_le_bytes(arr),
+                    })
+                    .collect();
                 Ok(NbtTag::LongArray(out))
             }
             other => Err(NbtError::InvalidTagId(other)),
@@ -260,15 +274,12 @@ impl<'a> NbtReader<'a> {
             }
             let name_len = self.read_u16()? as usize;
             let name_bytes = self.read_bytes(name_len)?;
-            let keep = match std::str::from_utf8(name_bytes) {
-                Ok(s) => keep_key(s),
-                Err(_) => {
-                    let decoded = decode_mutf8(name_bytes);
-                    keep_key(&decoded)
-                }
+            let name_cow = match std::str::from_utf8(name_bytes) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => Cow::Owned(decode_mutf8(name_bytes)),
             };
-            if keep {
-                let name = decode_mutf8(name_bytes);
+            if keep_key(&name_cow) {
+                let name = name_cow.into_owned();
                 let val = self.read_payload(tid)?;
                 compound.insert(name, val);
             } else {
@@ -356,6 +367,7 @@ impl NbtWriter {
             NbtTag::Double(v) => self.write_f64(*v),
             NbtTag::ByteArray(arr) => {
                 self.write_i32(arr.len() as i32);
+                self.buf.reserve(arr.len());
                 for &b in arr {
                     self.buf.push(b as u8);
                 }
@@ -376,12 +388,14 @@ impl NbtWriter {
             NbtTag::Compound(c) => self.write_compound(c),
             NbtTag::IntArray(arr) => {
                 self.write_i32(arr.len() as i32);
+                self.buf.reserve(arr.len() * 4);
                 for &v in arr {
                     self.write_i32(v);
                 }
             }
             NbtTag::LongArray(arr) => {
                 self.write_i32(arr.len() as i32);
+                self.buf.reserve(arr.len() * 8);
                 for &v in arr {
                     self.write_i64(v);
                 }
@@ -400,10 +414,8 @@ impl NbtWriter {
 }
 
 fn decode_mutf8(bytes: &[u8]) -> String {
-    // Fast path for valid standard UTF-8 without 0xC0 0x80
-    if !bytes.windows(2).any(|w| w == [0xC0, 0x80])
-        && let Ok(s) = std::str::from_utf8(bytes)
-    {
+    // Valid standard UTF-8 cannot contain overlong Modified UTF-8 null [0xC0, 0x80].
+    if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
     }
     // Fallback handling Java Modified UTF-8 null bytes & lossy sequences
@@ -439,10 +451,6 @@ fn decompress_auto_cow(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
         }
     }
     Ok(Cow::Borrowed(bytes))
-}
-
-pub fn decompress_auto(bytes: &[u8]) -> Result<Vec<u8>> {
-    Ok(decompress_auto_cow(bytes)?.into_owned())
 }
 
 pub fn read_nbt(bytes: &[u8], endian: Endianness) -> Result<(String, NbtCompound)> {

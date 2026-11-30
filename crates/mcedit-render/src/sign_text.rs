@@ -1,4 +1,4 @@
-use crate::mesher::{MeshBucket, TerrainVertex};
+use crate::mesher::{MeshBucket, scale_rgb};
 use glam::{IVec3, Vec3};
 use mcedit_core::{BlockMeta, BlockShape, BlockState};
 use std::f32::consts::TAU;
@@ -46,32 +46,40 @@ impl StyledSpan {
     }
 }
 
+/// Minecraft Java Edition 16-color palette (`§0`–`§f`) shared by both legacy codes and JSON names.
+const JAVA_PALETTE: [(&str, [u8; 3]); 16] = [
+    ("black", [0x00, 0x00, 0x00]),
+    ("dark_blue", [0x00, 0x00, 0xAA]),
+    ("dark_green", [0x00, 0xAA, 0x00]),
+    ("dark_aqua", [0x00, 0xAA, 0xAA]),
+    ("dark_red", [0xAA, 0x00, 0x00]),
+    ("dark_purple", [0xAA, 0x00, 0xAA]),
+    ("gold", [0xFF, 0xAA, 0x00]),
+    ("gray", [0xAA, 0xAA, 0xAA]),
+    ("dark_gray", [0x55, 0x55, 0x55]),
+    ("blue", [0x55, 0x55, 0xFF]),
+    ("green", [0x55, 0xFF, 0x55]),
+    ("aqua", [0x55, 0xFF, 0xFF]),
+    ("red", [0xFF, 0x55, 0x55]),
+    ("light_purple", [0xFF, 0x55, 0xFF]),
+    ("yellow", [0xFF, 0xFF, 0x55]),
+    ("white", [0xFF, 0xFF, 0xFF]),
+];
+
 /// Maps Minecraft **Java Edition** `§0`–`§f` color codes (case-insensitive) to exact sRGB.
 /// Bedrock-only codes (`§g`–`§v`) intentionally return `None`.
 pub fn java_color_code(code: char) -> Option<[u8; 3]> {
-    match code.to_ascii_lowercase() {
-        '0' => Some([0x00, 0x00, 0x00]), // black
-        '1' => Some([0x00, 0x00, 0xAA]), // dark_blue
-        '2' => Some([0x00, 0xAA, 0x00]), // dark_green
-        '3' => Some([0x00, 0xAA, 0xAA]), // dark_aqua
-        '4' => Some([0xAA, 0x00, 0x00]), // dark_red
-        '5' => Some([0xAA, 0x00, 0xAA]), // dark_purple
-        '6' => Some([0xFF, 0xAA, 0x00]), // gold
-        '7' => Some([0xAA, 0xAA, 0xAA]), // gray
-        '8' => Some([0x55, 0x55, 0x55]), // dark_gray
-        '9' => Some([0x55, 0x55, 0xFF]), // blue
-        'a' => Some([0x55, 0xFF, 0x55]), // green
-        'b' => Some([0x55, 0xFF, 0xFF]), // aqua
-        'c' => Some([0xFF, 0x55, 0x55]), // red
-        'd' => Some([0xFF, 0x55, 0xFF]), // light_purple
-        'e' => Some([0xFF, 0xFF, 0x55]), // yellow
-        'f' => Some([0xFF, 0xFF, 0xFF]), // white
-        _ => None,
-    }
+    let idx = match code {
+        '0'..='9' => (code as u8 - b'0') as usize,
+        'a'..='f' => (code as u8 - b'a' + 10) as usize,
+        'A'..='F' => (code as u8 - b'A' + 10) as usize,
+        _ => return None,
+    };
+    Some(JAVA_PALETTE[idx].1)
 }
 
 /// Parses a Minecraft Java Edition JSON/NBT `"color"` field (one of the 16 named Java colors
-/// or a `#RRGGBB` hex color added in 1.16).
+/// or a `#RRGGBB` hex color added in 1.16) without heap allocation.
 pub fn java_named_or_hex_color(name: &str) -> Option<[u8; 3]> {
     let trimmed = name.trim();
     if let Some(hex) = trimmed.strip_prefix('#')
@@ -80,25 +88,10 @@ pub fn java_named_or_hex_color(name: &str) -> Option<[u8; 3]> {
     {
         return Some([((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8]);
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "black" => Some([0x00, 0x00, 0x00]),
-        "dark_blue" => Some([0x00, 0x00, 0xAA]),
-        "dark_green" => Some([0x00, 0xAA, 0x00]),
-        "dark_aqua" => Some([0x00, 0xAA, 0xAA]),
-        "dark_red" => Some([0xAA, 0x00, 0x00]),
-        "dark_purple" => Some([0xAA, 0x00, 0xAA]),
-        "gold" => Some([0xFF, 0xAA, 0x00]),
-        "gray" => Some([0xAA, 0xAA, 0xAA]),
-        "dark_gray" => Some([0x55, 0x55, 0x55]),
-        "blue" => Some([0x55, 0x55, 0xFF]),
-        "green" => Some([0x55, 0xFF, 0x55]),
-        "aqua" => Some([0x55, 0xFF, 0xFF]),
-        "red" => Some([0xFF, 0x55, 0x55]),
-        "light_purple" => Some([0xFF, 0x55, 0xFF]),
-        "yellow" => Some([0xFF, 0xFF, 0x55]),
-        "white" => Some([0xFF, 0xFF, 0xFF]),
-        _ => None,
-    }
+    JAVA_PALETTE
+        .iter()
+        .find(|&&(k, _)| trimmed.eq_ignore_ascii_case(k))
+        .map(|&(_, rgb)| rgb)
 }
 
 /// Parses Minecraft **Java Edition** `§` formatting codes inside `raw`, starting from `base_style`
@@ -202,6 +195,38 @@ pub fn obfuscated_ascii_for(seed: u64) -> u8 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     POOL[(x as usize) % POOL.len()]
+}
+
+/// Deterministic position-based salt for `§k` obfuscated text rendering (3D signs and 2D nametags).
+#[inline]
+pub fn pos_obfuscate_salt(pos: Vec3) -> u64 {
+    ((pos.x.to_bits() as u64).wrapping_mul(31))
+        ^ ((pos.y.to_bits() as u64).wrapping_mul(131))
+        ^ ((pos.z.to_bits() as u64).wrapping_mul(8191))
+}
+
+/// Resolves a character to a printable ASCII code in our 5x7 bitmap font atlas, applying
+/// deterministic `§k` obfuscation when `obfuscated` is true.
+#[inline]
+pub fn resolve_font_ascii(
+    ch: char,
+    obfuscated: bool,
+    salt: u64,
+    row_idx: usize,
+    char_idx: usize,
+    obfuscate_tick: u64,
+) -> u8 {
+    if obfuscated {
+        let seed = salt
+            ^ ((row_idx as u64).wrapping_mul(1009))
+            ^ ((char_idx as u64).wrapping_mul(9173))
+            ^ obfuscate_tick.wrapping_mul(0x517C_C1B7_2722_0A95);
+        obfuscated_ascii_for(seed)
+    } else if (0x20..=0x7E).contains(&(ch as u32)) {
+        ch as u8
+    } else {
+        b'?'
+    }
 }
 
 /// Exact 3D world-space geometry of a Minecraft wooden sign board, shared by both the
@@ -316,6 +341,23 @@ impl SignPlacement {
         }
     }
 
+    /// Applies hanging-sign board dimensions if the block entity reports a hanging sign
+    /// whose block state wasn't already flagged as hanging.
+    pub fn with_hanging(mut self, block_pos: IVec3, is_hanging: bool) -> Self {
+        if is_hanging && !self.is_hanging {
+            self.is_hanging = true;
+            self.center = Vec3::new(
+                block_pos.x as f32 + 0.5,
+                block_pos.y as f32 + 0.34,
+                block_pos.z as f32 + 0.5,
+            );
+            self.width = 0.875;
+            self.height = 0.625;
+            self.thickness = 0.125;
+        }
+        self
+    }
+
     /// Emits the 6 outward-CCW wooden faces of this sign board (oriented by `right`, `up`, `normal`)
     /// into `bucket` using the provided texture UV and base directional-shaded color.
     pub fn emit_board_box(
@@ -342,28 +384,49 @@ impl SignPlacement {
         let b_br = (c - n + r - u).to_array();
         let b_bl = (c - n - r - u).to_array();
 
-        let scale = |col: [u8; 4], f: f32| -> [u8; 4] {
-            [
-                (col[0] as f32 * f).clamp(0.0, 255.0) as u8,
-                (col[1] as f32 * f).clamp(0.0, 255.0) as u8,
-                (col[2] as f32 * f).clamp(0.0, 255.0) as u8,
-                col[3],
-            ]
-        };
-
         // Outward CCW quads matching shared_quad_ibuf `[0, 2, 1, 0, 3, 2]` (TL, TR, BR, BL):
         // Front (+normal)
-        bucket.push_quad([f_tl, f_tr, f_br, f_bl], uv, scale(base_color, 0.92));
+        bucket.push_quad([f_tl, f_tr, f_br, f_bl], uv, scale_rgb(base_color, 0.92));
         // Back (-normal)
-        bucket.push_quad([b_tr, b_tl, b_bl, b_br], uv, scale(base_color, 0.85));
+        bucket.push_quad([b_tr, b_tl, b_bl, b_br], uv, scale_rgb(base_color, 0.85));
         // Top (+up)
         bucket.push_quad([b_tl, b_tr, f_tr, f_tl], uv, base_color);
         // Bottom (-up)
-        bucket.push_quad([f_bl, f_br, b_br, b_bl], uv, scale(base_color, 0.60));
+        bucket.push_quad([f_bl, f_br, b_br, b_bl], uv, scale_rgb(base_color, 0.60));
         // Right (+right)
-        bucket.push_quad([f_tr, b_tr, b_br, f_br], uv, scale(base_color, 0.74));
+        bucket.push_quad([f_tr, b_tr, b_br, f_br], uv, scale_rgb(base_color, 0.74));
         // Left (-right)
-        bucket.push_quad([b_tl, f_tl, f_bl, b_bl], uv, scale(base_color, 0.74));
+        bucket.push_quad([b_tl, f_tl, f_bl, b_bl], uv, scale_rgb(base_color, 0.74));
+    }
+}
+
+struct SignFaceBasis {
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    normal: Vec3,
+    width: f32,
+    height: f32,
+}
+
+impl SignFaceBasis {
+    #[inline]
+    fn push_glyph(
+        &self,
+        out: &mut MeshBucket,
+        normal_offset: f32,
+        rect: [f32; 4], // [x0, x1, y_top, y_bot]
+        top_slant: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) {
+        let origin = self.center + self.normal * normal_offset;
+        let [x0, x1, y_top, y_bot] = rect;
+        let tl = (origin + self.right * (x0 + top_slant) + self.up * y_top).to_array();
+        let tr = (origin + self.right * (x1 + top_slant) + self.up * y_top).to_array();
+        let br = (origin + self.right * x1 + self.up * y_bot).to_array();
+        let bl = (origin + self.right * x0 + self.up * y_bot).to_array();
+        out.push_quad([tl, tr, br, bl], uv, color);
     }
 }
 
@@ -382,18 +445,19 @@ pub fn push_sign_text_quads(
     obfuscate_tick: u64,
 ) {
     let front_offset = placement.thickness * 0.5 + 0.009;
-    let pos_salt = ((placement.center.x.to_bits() as u64).wrapping_mul(31))
-        ^ ((placement.center.y.to_bits() as u64).wrapping_mul(131))
-        ^ ((placement.center.z.to_bits() as u64).wrapping_mul(8191));
+    let pos_salt = pos_obfuscate_salt(placement.center);
     if !front_lines.is_empty() {
+        let basis = SignFaceBasis {
+            center: placement.center + placement.normal * front_offset,
+            right: placement.right,
+            up: placement.up,
+            normal: placement.normal,
+            width: placement.width,
+            height: placement.height,
+        };
         emit_sign_face_lines(
             out,
-            placement.center + placement.normal * front_offset,
-            placement.right,
-            placement.up,
-            placement.normal,
-            placement.width,
-            placement.height,
+            &basis,
             front_lines,
             front_default_color,
             front_glowing,
@@ -402,14 +466,17 @@ pub fn push_sign_text_quads(
         );
     }
     if !back_lines.is_empty() && (!placement.is_wall || placement.is_hanging) {
+        let basis = SignFaceBasis {
+            center: placement.center - placement.normal * front_offset,
+            right: -placement.right,
+            up: placement.up,
+            normal: -placement.normal,
+            width: placement.width,
+            height: placement.height,
+        };
         emit_sign_face_lines(
             out,
-            placement.center - placement.normal * front_offset,
-            -placement.right,
-            placement.up,
-            -placement.normal,
-            placement.width,
-            placement.height,
+            &basis,
             back_lines,
             back_default_color,
             back_glowing,
@@ -429,23 +496,17 @@ fn glowing_outline_color(col: [u8; 4]) -> [u8; 4] {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_sign_face_lines(
     out: &mut MeshBucket,
-    face_center: Vec3,
-    right: Vec3,
-    up: Vec3,
-    normal: Vec3,
-    board_w: f32,
-    board_h: f32,
+    basis: &SignFaceBasis,
     lines: &[Vec<StyledSpan>],
     default_color: [u8; 4],
     glowing: bool,
     face_salt: u64,
     obfuscate_tick: u64,
 ) {
-    let usable_w = board_w * 0.90;
-    let usable_h = board_h * 0.86;
+    let usable_w = basis.width * 0.90;
+    let usable_h = basis.height * 0.86;
     let num_rows = lines.len().clamp(1, 4);
     let base_row_h = usable_h / 4.0;
     let base_glyph_h = base_row_h * 0.80;
@@ -457,22 +518,23 @@ fn emit_sign_face_lines(
     let total_block_h = (num_rows as f32) * base_row_h;
     let top_y = total_block_h * 0.5;
 
-    let mut styled_chars: Vec<(char, TextStyle)> = Vec::new();
     for (row_idx, line) in lines.iter().take(4).enumerate() {
-        styled_chars.clear();
+        let mut raw_w = 0.0f32;
         for span in line {
-            for ch in span.text.chars() {
-                styled_chars.push((ch, span.style));
+            let count = span.text.chars().count();
+            if count > 0 {
+                let per_char = if span.style.bold {
+                    base_advance * 1.14
+                } else {
+                    base_advance
+                };
+                raw_w += per_char * (count as f32);
             }
         }
-        if styled_chars.is_empty() {
+        if raw_w <= 0.0 {
             continue;
         }
 
-        let raw_w: f32 = styled_chars
-            .iter()
-            .map(|(_, st)| if st.bold { base_advance * 1.14 } else { base_advance })
-            .sum();
         let fit_scale = if raw_w > usable_w {
             usable_w / raw_w
         } else {
@@ -487,152 +549,99 @@ fn emit_sign_face_lines(
         let gy_top = row_center_y + gh * 0.5;
         let gy_bot = row_center_y - gh * 0.5;
         let mut gx = -line_w * 0.5;
+        let mut ci = 0usize;
 
-        for (ci, &(ch, style)) in styled_chars.iter().enumerate() {
+        for span in line {
+            let style = span.style;
             let char_adv = if style.bold { adv * 1.14 } else { adv };
             let col = style
                 .color
                 .map(|[r, g, b]| [r, g, b, 255])
                 .unwrap_or(default_color);
-
-            // Underline (§n) & Strikethrough (§m) span spaces too, matching Java Edition
-            if style.underlined {
-                let uy_top = gy_bot - gh * 0.04;
-                let uy_bot = gy_bot - gh * 0.16;
-                push_oriented_glyph(
-                    out,
-                    face_center + normal * 0.0005,
-                    right,
-                    up,
-                    gx,
-                    gx + char_adv,
-                    uy_top,
-                    uy_bot,
-                    0.0,
-                    solid_uv,
-                    col,
-                );
-            }
-            if style.strikethrough {
-                let sy_top = row_center_y + gh * 0.06;
-                let sy_bot = row_center_y - gh * 0.06;
-                push_oriented_glyph(
-                    out,
-                    face_center + normal * 0.001,
-                    right,
-                    up,
-                    gx,
-                    gx + char_adv,
-                    sy_top,
-                    sy_bot,
-                    0.0,
-                    solid_uv,
-                    col,
-                );
-            }
-
-            if ch == ' ' {
-                gx += char_adv;
-                continue;
-            }
-
-            let code = if style.obfuscated {
-                let seed = face_salt
-                    ^ ((row_idx as u64).wrapping_mul(1009))
-                    ^ ((ci as u64).wrapping_mul(9173))
-                    ^ obfuscate_tick.wrapping_mul(0x517C_C1B7_2722_0A95);
-                obfuscated_ascii_for(seed)
-            } else if (0x20..=0x7E).contains(&(ch as u32)) {
-                ch as u8
-            } else {
-                b'?'
-            };
-            let uv = glyph_uv(code);
             let italic_slant = if style.italic { gw * 0.28 } else { 0.0 };
             let bold_dx = gw * 0.16;
+            let outline_col = if glowing {
+                glowing_outline_color(col)
+            } else {
+                [0; 4]
+            };
 
-            if glowing {
-                let outline_col = glowing_outline_color(col);
-                let o = gw * 0.14;
-                let back_n = normal * -0.002;
-                for (ox, oy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
-                    push_oriented_glyph(
+            for ch in span.text.chars() {
+                // Underline (§n) & Strikethrough (§m) span spaces too, matching Java Edition
+                if style.underlined {
+                    basis.push_glyph(
                         out,
-                        face_center + back_n,
-                        right,
-                        up,
-                        gx + ox,
-                        gx + gw + ox,
-                        gy_top + oy,
-                        gy_bot + oy,
-                        italic_slant,
-                        uv,
-                        outline_col,
+                        0.0005,
+                        [gx, gx + char_adv, gy_bot - gh * 0.04, gy_bot - gh * 0.16],
+                        0.0,
+                        solid_uv,
+                        col,
                     );
                 }
-            }
+                if style.strikethrough {
+                    basis.push_glyph(
+                        out,
+                        0.001,
+                        [
+                            gx,
+                            gx + char_adv,
+                            row_center_y + gh * 0.06,
+                            row_center_y - gh * 0.06,
+                        ],
+                        0.0,
+                        solid_uv,
+                        col,
+                    );
+                }
 
-            push_oriented_glyph(
-                out,
-                face_center,
-                right,
-                up,
-                gx,
-                gx + gw,
-                gy_top,
-                gy_bot,
-                italic_slant,
-                uv,
-                col,
-            );
+                if ch == ' ' {
+                    gx += char_adv;
+                    ci += 1;
+                    continue;
+                }
 
-            if style.bold {
-                push_oriented_glyph(
-                    out,
-                    face_center + normal * 0.0003,
-                    right,
-                    up,
-                    gx + bold_dx,
-                    gx + gw + bold_dx,
-                    gy_top,
-                    gy_bot,
-                    italic_slant,
-                    uv,
-                    col,
+                let code = resolve_font_ascii(
+                    ch,
+                    style.obfuscated,
+                    face_salt,
+                    row_idx,
+                    ci,
+                    obfuscate_tick,
                 );
-            }
+                let uv = glyph_uv(code);
 
-            gx += char_adv;
+                if glowing {
+                    let o = gw * 0.14;
+                    for (ox, oy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
+                        basis.push_glyph(
+                            out,
+                            -0.002,
+                            [gx + ox, gx + gw + ox, gy_top + oy, gy_bot + oy],
+                            italic_slant,
+                            uv,
+                            outline_col,
+                        );
+                    }
+                }
+
+                basis.push_glyph(out, 0.0, [gx, gx + gw, gy_top, gy_bot], italic_slant, uv, col);
+
+                if style.bold {
+                    basis.push_glyph(
+                        out,
+                        0.0003,
+                        [gx + bold_dx, gx + gw + bold_dx, gy_top, gy_bot],
+                        italic_slant,
+                        uv,
+                        col,
+                    );
+                }
+
+                gx += char_adv;
+                ci += 1;
+            }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn push_oriented_glyph(
-    out: &mut MeshBucket,
-    origin: Vec3,
-    right: Vec3,
-    up: Vec3,
-    x0: f32,
-    x1: f32,
-    y_top: f32,
-    y_bot: f32,
-    top_slant: f32,
-    uv: [f32; 4],
-    color: [u8; 4],
-) {
-    let tl = (origin + right * (x0 + top_slant) + up * y_top).to_array();
-    let tr = (origin + right * (x1 + top_slant) + up * y_top).to_array();
-    let br = (origin + right * x1 + up * y_bot).to_array();
-    let bl = (origin + right * x0 + up * y_bot).to_array();
-    let [u0, v0, u1, v1] = uv;
-    out.vertices.extend_from_slice(&[
-        TerrainVertex { pos: tl, uv: [u0, v0], color },
-        TerrainVertex { pos: tr, uv: [u1, v0], color },
-        TerrainVertex { pos: br, uv: [u1, v1], color },
-        TerrainVertex { pos: bl, uv: [u0, v1], color },
-    ]);
 }
 
 #[inline]

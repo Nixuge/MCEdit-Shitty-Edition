@@ -2,11 +2,8 @@ use crate::editor::EditorState;
 use crate::jobs::JobOutcome;
 use crate::ui::param_ui;
 use egui::Ui;
-use mcedit_core::{BlockState, EditTransaction};
-use mcedit_plugins::{
-    ParamKind, ParamMap, ParamValue, PluginContext, PluginRegistry, ProgressHandle,
-    default_param_map,
-};
+use mcedit_core::EditTransaction;
+use mcedit_plugins::{ParamMap, PluginContext, PluginRegistry, ProgressHandle, default_param_map};
 use std::collections::HashMap;
 
 pub struct FilterToolState {
@@ -62,25 +59,14 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
         let params = editor.filter.params_by_id.entry(fid.clone()).or_default();
 
         if let Some(pick_key) = param_ui::draw_param_form(ui, &defs, params) {
-            let current = match params.get(&pick_key) {
-                Some(ParamValue::Block {
-                    state,
-                    match_base_only,
-                }) => (state.clone(), *match_base_only),
-                _ => (BlockState::new("minecraft:stone"), false),
-            };
-            let allow_wild = defs.iter().any(|d| {
-                d.key == pick_key
-                    && matches!(d.kind, ParamKind::Block { allow_wildcard: true, .. })
-            });
-            editor.block_picker = Some(crate::ui::block_picker::BlockPickerModal::new(
+            editor.block_picker = Some(param_ui::block_picker_for_param(
+                &defs,
+                params,
+                &pick_key,
                 crate::ui::block_picker::BlockPickerTarget::FilterParam {
                     filter_id: fid.clone(),
-                    key: pick_key,
+                    key: pick_key.clone(),
                 },
-                current.0,
-                allow_wild,
-                current.1,
             ));
         }
 

@@ -1,8 +1,8 @@
 use crate::schema::{ParamDef, ParamKind, ParamMap, get_block, get_int, get_string};
-use crate::traits::{FilterPlugin, PluginContext};
+use crate::traits::{FilterPlugin, PluginContext, record_box_chunks};
 use glam::IVec3;
 use mcedit_core::{
-    BlockState, BlockStateId, BoundingBox, ChunkPos, analyze_box, delete_entities_in_box,
+    BlockState, BlockStateId, BoundingBox, analyze_box, delete_entities_in_box,
 };
 
 pub fn stock_filters() -> Vec<Box<dyn FilterPlugin>> {
@@ -16,13 +16,29 @@ pub fn stock_filters() -> Vec<Box<dyn FilterPlugin>> {
     ]
 }
 
-fn record_selection_chunks(ctx: &mut PluginContext<'_>, selection: BoundingBox) {
-    for cp in selection.iter_chunks() {
-        if ctx.world.chunk_exists(ctx.dim, cp) {
-            ctx.tx.record_chunk_if_needed(ctx.world, cp);
+fn scan_surface_columns(
+    ctx: &mut PluginContext<'_>,
+    selection: BoundingBox,
+    w: usize,
+    l: usize,
+) -> (Vec<i32>, Vec<BlockStateId>) {
+    let mut heights = vec![selection.min.y; w * l];
+    let mut top_blocks = vec![BlockStateId::AIR; w * l];
+    for rz in 0..l {
+        for rx in 0..w {
+            let wx = selection.min.x + rx as i32;
+            let wz = selection.min.z + rz as i32;
+            for wy in (selection.min.y..selection.max.y).rev() {
+                let b = ctx.world.get_block(ctx.dim, IVec3::new(wx, wy, wz));
+                if b != BlockStateId::AIR {
+                    heights[rz * w + rx] = wy + 1;
+                    top_blocks[rz * w + rx] = b;
+                    break;
+                }
+            }
         }
     }
-    ctx.tx.expand_dirty_box(selection);
+    (heights, top_blocks)
 }
 
 pub struct TopsoilFilter;
@@ -58,7 +74,7 @@ impl FilterPlugin for TopsoilFilter {
             .unwrap_or_else(|| (BlockState::new("minecraft:grass"), false));
         let fill_id = ctx.world.registry.write().intern(st);
         let depth = get_int(params, "depth", 1).max(1) as i32;
-        record_selection_chunks(ctx, selection);
+        record_box_chunks(ctx, selection);
 
         let total = (selection.size().x as u64) * (selection.size().z as u64);
         let mut done = 0u64;
@@ -134,7 +150,7 @@ impl FilterPlugin for SetBiomeFilter {
         let biome_id = get_string(params, "biome", "1")
             .parse::<u8>()
             .unwrap_or(1);
-        record_selection_chunks(ctx, selection);
+        record_box_chunks(ctx, selection);
 
         for cp in selection.iter_chunks() {
             let origin = cp.world_origin();
@@ -174,7 +190,7 @@ impl FilterPlugin for SmoothFilter {
         params: &ParamMap,
     ) -> Result<(), String> {
         let iters = get_int(params, "iterations", 1).clamp(1, 10);
-        record_selection_chunks(ctx, selection);
+        record_box_chunks(ctx, selection);
         let w = selection.size().x as usize;
         let l = selection.size().z as usize;
         if w == 0 || l == 0 {
@@ -182,22 +198,7 @@ impl FilterPlugin for SmoothFilter {
         }
 
         for _ in 0..iters {
-            let mut heights = vec![selection.min.y; w * l];
-            let mut top_blocks = vec![BlockStateId::AIR; w * l];
-            for rz in 0..l {
-                for rx in 0..w {
-                    let wx = selection.min.x + rx as i32;
-                    let wz = selection.min.z + rz as i32;
-                    for wy in (selection.min.y..selection.max.y).rev() {
-                        let b = ctx.world.get_block(ctx.dim, IVec3::new(wx, wy, wz));
-                        if b != BlockStateId::AIR {
-                            heights[rz * w + rx] = wy + 1;
-                            top_blocks[rz * w + rx] = b;
-                            break;
-                        }
-                    }
-                }
-            }
+            let (heights, top_blocks) = scan_surface_columns(ctx, selection, w, l);
 
             let mut target_h = heights.clone();
             for rz in 0..l {
@@ -260,29 +261,14 @@ impl FilterPlugin for DecliffFilter {
         params: &ParamMap,
     ) -> Result<(), String> {
         let max_step = get_int(params, "max_step", 2).max(1) as i32;
-        record_selection_chunks(ctx, selection);
+        record_box_chunks(ctx, selection);
         let w = selection.size().x as usize;
         let l = selection.size().z as usize;
         if w < 2 || l < 2 {
             return Ok(());
         }
 
-        let mut heights = vec![selection.min.y; w * l];
-        let mut top_blocks = vec![BlockStateId::AIR; w * l];
-        for rz in 0..l {
-            for rx in 0..w {
-                let wx = selection.min.x + rx as i32;
-                let wz = selection.min.z + rz as i32;
-                for wy in (selection.min.y..selection.max.y).rev() {
-                    let b = ctx.world.get_block(ctx.dim, IVec3::new(wx, wy, wz));
-                    if b != BlockStateId::AIR {
-                        heights[rz * w + rx] = wy + 1;
-                        top_blocks[rz * w + rx] = b;
-                        break;
-                    }
-                }
-            }
-        }
+        let (heights, _) = scan_surface_columns(ctx, selection, w, l);
 
         let mut new_h = heights.clone();
         for rz in 0..l {
@@ -309,7 +295,6 @@ impl FilterPlugin for DecliffFilter {
                 for wy in new_h[rz * w + rx]..heights[rz * w + rx] {
                     ctx.world.set_block(ctx.dim, IVec3::new(wx, wy, wz), BlockStateId::AIR);
                 }
-                let _ = top_blocks[rz * w + rx];
             }
         }
         Ok(())
@@ -350,7 +335,6 @@ impl FilterPlugin for FindBlocksFilter {
             .map(|(_, c)| *c)
             .sum();
         ctx.message = Some(format!("Found {count} matching '{st}' in selection."));
-        let _ = ChunkPos::new(0, 0);
         Ok(())
     }
 }

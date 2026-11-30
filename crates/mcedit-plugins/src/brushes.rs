@@ -1,5 +1,5 @@
 use crate::schema::{ParamDef, ParamKind, ParamMap, get_block, get_int};
-use crate::traits::{BrushMaskOptions, BrushPlugin, PluginContext};
+use crate::traits::{BrushMaskOptions, BrushPlugin, PluginContext, hash_pos, record_box_chunks};
 use ahash::{AHashMap, AHashSet};
 use glam::IVec3;
 use mcedit_core::{
@@ -95,15 +95,6 @@ fn intern_param_block(ctx: &mut PluginContext<'_>, params: &ParamMap, key: &str,
     (id, wildcard)
 }
 
-fn record_box_chunks(ctx: &mut PluginContext<'_>, b: BoundingBox) {
-    for cp in b.iter_chunks() {
-        if ctx.world.chunk_exists(ctx.dim, cp) {
-            ctx.tx.record_chunk_if_needed(ctx.world, cp);
-        }
-    }
-    ctx.tx.expand_dirty_box(b);
-}
-
 pub struct FillBrush;
 impl BrushPlugin for FillBrush {
     fn id(&self) -> &'static str { "fill" }
@@ -173,7 +164,11 @@ impl BrushPlugin for ReplaceBrush {
         for off in mask.sample_offsets(stroke_seed) {
             let p = center + off;
             let cur = ctx.world.get_block(ctx.dim, p);
-            let matched = ctx.world.registry.read().matches(cur, target_id, wildcard);
+            let matched = if wildcard {
+                ctx.world.registry.read().matches(cur, target_id, true)
+            } else {
+                cur == target_id
+            };
             if matched {
                 ctx.world.set_block(ctx.dim, p, fill_id);
             }
@@ -225,7 +220,7 @@ impl BrushPlugin for VariedFillBrush {
         record_box_chunks(ctx, mask.bounding_box(center));
         for off in mask.sample_offsets(stroke_seed) {
             let p = center + off;
-            let roll = mix_hash(stroke_seed, p) % 100;
+            let roll = hash_pos(stroke_seed, p) % 100;
             let chosen = if roll < chance_a { a_id } else { b_id };
             ctx.world.set_block(ctx.dim, p, chosen);
         }
@@ -286,8 +281,13 @@ impl BrushPlugin for VariedReplaceBrush {
         for off in mask.sample_offsets(stroke_seed) {
             let p = center + off;
             let cur = ctx.world.get_block(ctx.dim, p);
-            if ctx.world.registry.read().matches(cur, target_id, wildcard) {
-                let roll = mix_hash(stroke_seed, p) % 100;
+            let matched = if wildcard {
+                ctx.world.registry.read().matches(cur, target_id, true)
+            } else {
+                cur == target_id
+            };
+            if matched {
+                let roll = hash_pos(stroke_seed, p) % 100;
                 ctx.world.set_block(ctx.dim, p, if roll < chance_a { a_id } else { b_id });
             }
         }
@@ -389,8 +389,9 @@ impl BrushPlugin for ErodeBrush {
             for &off in &offsets {
                 let p = center + off;
                 let cur = ctx.world.get_block(ctx.dim, p);
-                let mut air_neighbors = 0;
-                let mut solid_counts: AHashMap<BlockStateId, usize> = AHashMap::new();
+                let mut air_neighbors = 0u8;
+                let mut solid_counts: [(BlockStateId, u8); 6] = [(BlockStateId::AIR, 0); 6];
+                let mut solid_len = 0usize;
                 for n in [
                     IVec3::X,
                     IVec3::NEG_X,
@@ -402,15 +403,18 @@ impl BrushPlugin for ErodeBrush {
                     let nb = ctx.world.get_block(ctx.dim, p + n);
                     if nb == BlockStateId::AIR {
                         air_neighbors += 1;
+                    } else if let Some(slot) = solid_counts[..solid_len].iter_mut().find(|(id, _)| *id == nb) {
+                        slot.1 += 1;
                     } else {
-                        *solid_counts.entry(nb).or_insert(0) += 1;
+                        solid_counts[solid_len] = (nb, 1);
+                        solid_len += 1;
                     }
                 }
                 if cur != BlockStateId::AIR && air_neighbors >= 4 {
                     changes.push((p, BlockStateId::AIR));
                 } else if cur == BlockStateId::AIR && (6 - air_neighbors) >= 4 {
                     // Preserve blockstate variant via majority vote (fixes legacy erode clay bug!)
-                    if let Some((&best, _)) = solid_counts.iter().max_by_key(|(_, c)| *c) {
+                    if let Some(&(best, _)) = solid_counts[..solid_len].iter().max_by_key(|(_, c)| *c) {
                         changes.push((p, best));
                     }
                 }
@@ -525,28 +529,18 @@ impl BrushPlugin for PasteBrush {
         _params: &ParamMap,
         _stroke_seed: u64,
     ) -> Result<(), String> {
-        let Some(vol) = ctx.active_clipboard.cloned() else {
+        let Some(vol) = ctx.active_clipboard else {
             return Err("Clipboard is empty. Copy or import a schematic first.".to_string());
         };
         let origin = center - IVec3::new(vol.size.x as i32 / 2, 0, vol.size.z as i32 / 2);
         paste_volume(
             ctx.world,
             ctx.dim,
-            &vol,
+            vol,
             origin,
             &CopyOptions::default(),
             ctx.tx,
         );
         Ok(())
     }
-}
-
-fn mix_hash(seed: u64, p: IVec3) -> u64 {
-    let mut x = seed
-        ^ (p.x as i64 as u64).wrapping_mul(0x9E3779B97F4A7C15)
-        ^ (p.y as i64 as u64).wrapping_mul(0xBF58476D1CE4E5B9)
-        ^ (p.z as i64 as u64).wrapping_mul(0x94D049BB133111EB);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
-    x ^ (x >> 27)
 }

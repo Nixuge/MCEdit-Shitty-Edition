@@ -4,6 +4,8 @@ mod app;
 mod config;
 mod editor;
 mod jobs;
+mod keybinds;
+mod streaming;
 mod tools;
 mod ui;
 #[cfg(target_os = "linux")]

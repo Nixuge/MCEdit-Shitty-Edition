@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, InvalidWorldBehavior};
 use crate::jobs::{JobManager, JobOutcome};
+use crate::streaming::{ChunkStreamer, StreamContext};
 use crate::tools::ToolId;
 use crate::tools::brush::BrushToolState;
 use crate::tools::chunk::ChunkToolState;
@@ -18,31 +19,19 @@ use ahash::{AHashMap, AHashSet};
 use glam::{IVec3, Vec3};
 use mcedit_core::{
     AnalysisResult, BlockRegistry, BlockStateId, BoundingBox, Chunk, ChunkPos, DiffKind,
-    DimensionId, EditTransaction, Face, LightingEngine, LodChunkSurface, LodChunkVoxels,
-    SchematicVolume, World, analyze_box, classify_block_diff, copy_from_format_in_box,
-    extract_volume,
+    DimensionId, EditTransaction, Face, LightingEngine, SchematicVolume, World, analyze_box,
+    classify_block_diff, copy_from_format_in_box, extract_volume, read_nbt_pos3,
 };
 use mcedit_formats::FormatRegistry;
 use mcedit_plugins::PluginRegistry;
 use mcedit_render::{
-    CameraController, ChunkNeighborSnapshot, CompareWorldBSnapshot, LodColorTable, LodRaycastIndex,
-    LodRegionKey, LodTileOccupancy, MeshOptions, OverlayMeshBuilder, RaycastHit, SectionMeshData,
-    SectionMeshKey, TextureAtlas, ViewMode, WorldRenderer, mesh_chunk_compare, mesh_chunk_full,
-    mesh_lod_overhead_tile, mesh_lod_overhead_tile_compare, mesh_lod_voxel_tile,
-    mesh_lod_voxel_tile_compare, mesh_volume_preview, raycast_or_air, raycast_world_with_lod,
+    CameraController, LodColorTable, OverlayMeshBuilder, RaycastHit, TextureAtlas, ViewMode,
+    WorldRenderer, mesh_volume_preview, raycast_or_air, raycast_world_with_lod,
 };
 use parking_lot::RwLock;
-use rayon::prelude::*;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
-
-type EvictState = (DimensionId, ChunkPos, i32, i32, bool);
-type LodScanState = (DimensionId, (i32, i32), i32, i32, bool);
-type SharedMeshChunkCache = Arc<RwLock<AHashMap<(DimensionId, ChunkPos), Arc<Chunk>>>>;
+use std::time::Instant;
 
 pub struct ClipboardEntry {
     pub label: String,
@@ -94,29 +83,6 @@ pub struct InvalidWorldPrompt {
     pub error: String,
 }
 
-pub enum MeshTaskResult {
-    Lod0Chunk {
-        world_gen: u64,
-        dim: DimensionId,
-        pos: ChunkPos,
-        mesh: SectionMeshData,
-        loaded_clean: Option<Box<Chunk>>,
-    },
-    Lod0Aborted {
-        world_gen: u64,
-        dim: DimensionId,
-        pos: ChunkPos,
-    },
-    LodRegion {
-        world_gen: u64,
-        dim: DimensionId,
-        key: LodRegionKey,
-        mesh: SectionMeshData,
-        occupancy: Option<Arc<LodTileOccupancy>>,
-        covered_chunks: Vec<ChunkPos>,
-    },
-}
-
 pub struct EditorState {
     pub config: AppConfig,
     pub registry: Arc<RwLock<BlockRegistry>>,
@@ -162,49 +128,15 @@ pub struct EditorState {
     pub pending_atlas_reload: Option<Option<PathBuf>>,
     pub preview_dirty: bool,
 
-    // Async multi-LOD meshing & streaming state
-    pub lod0_meshed: AHashSet<(DimensionId, ChunkPos)>,
-    pub lod0_surface_only: AHashSet<(DimensionId, ChunkPos)>,
-    pub lod0_inflight: AHashSet<(DimensionId, ChunkPos)>,
-    pub lod0_priority_queue: VecDeque<ChunkPos>,
-    pub lod_regions_meshed: AHashMap<(DimensionId, i32, i32), u8>,
-    pub lod2d_regions_meshed: AHashSet<(DimensionId, i32, i32)>,
-    pub lod_regions_inflight: AHashSet<(DimensionId, LodRegionKey)>,
-    pub lod_region_chunks: AHashMap<(DimensionId, LodRegionKey), Vec<ChunkPos>>,
-    pub lod_raycast: LodRaycastIndex,
-    pub loaded_chunks_for_grid: AHashSet<(DimensionId, ChunkPos)>,
-    mesh_tx: Sender<MeshTaskResult>,
-    mesh_rx: Receiver<MeshTaskResult>,
-    world_gen: u64,
-    active_world_gen: Arc<AtomicU64>,
-    urgent_near_active: Arc<AtomicUsize>,
-    mesh_chunk_cache: SharedMeshChunkCache,
-
-    // Pre-sorted spiral offsets for LOD 0 and cached non-empty 8x8 LOD tiles
-    spiral_lod0_radius: i32,
-    spiral_lod0_offsets: Vec<(i32, i32)>,
-    spiral_cursor: usize,
-    last_lod0_cam_cp: Option<ChunkPos>,
-    last_evict_state: Option<EvictState>,
-    last_lod_scan_state: Option<LodScanState>,
-    lod_schedule_dirty: bool,
-    last_detail_distance: i32,
-    active_lod_tiles: Vec<(i32, i32)>,
-    lod_tiles_dirty: bool,
-
-    // World-locked 4-state chunk grid bounded to render distance
-    pub chunk_grid_dirty: bool,
-    grid_center_cp: ChunkPos,
-    last_grid_vd: i32,
-    last_grid_rebuild: Instant,
-    pub last_streaming_status: Option<(String, Instant)>,
-    pub last_dim: Option<DimensionId>,
+    streamer: ChunkStreamer,
+    last_dim: Option<DimensionId>,
     /// True once at least one world has been loaded during this app session (in-memory only,
     /// never persisted across app relaunches).
-    pub has_loaded_world_in_session: bool,
+    has_loaded_world_in_session: bool,
 
-    // Main-menu folder browser state
+    // Main-menu & Compare folder browser state
     pub browser_dir: PathBuf,
+    pub browser_dir_is_world: bool,
     pub browser_entries: Vec<BrowserEntry>,
     pub browser_dirty: bool,
     /// Present when the open world was opened from a folder, enabling quick prev/next switching.
@@ -224,6 +156,7 @@ impl EditorState {
             Arc::new(atlas.build_lod_colors(&reg))
         };
         let browser_dir = config.resolve_browser_dir();
+        let browser_dir_is_world = browser_dir.join("level.dat").is_file();
         let plugins = PluginRegistry::with_stock_plugins();
         let brush = BrushToolState::new(&plugins);
         let filter = FilterToolState::new(&plugins);
@@ -234,9 +167,6 @@ impl EditorState {
             base_speed: config.camera_speed,
             ..Default::default()
         };
-
-        let (mesh_tx, mesh_rx) = mpsc::channel();
-        let pending_atlas_reload = config.resource_pack_path.clone().map(Some);
 
         Self {
             config,
@@ -275,42 +205,14 @@ impl EditorState {
             invalid_world_prompt: None,
             should_exit: false,
             status_toast: None,
-            pending_atlas_reload,
+            // Startup GPU init already loads `config.resource_pack_path` directly; don't reload on Frame 1.
+            pending_atlas_reload: None,
             preview_dirty: true,
-            lod0_meshed: AHashSet::new(),
-            lod0_surface_only: AHashSet::new(),
-            lod0_inflight: AHashSet::new(),
-            lod0_priority_queue: VecDeque::new(),
-            lod_regions_meshed: AHashMap::new(),
-            lod2d_regions_meshed: AHashSet::new(),
-            lod_regions_inflight: AHashSet::new(),
-            lod_region_chunks: AHashMap::new(),
-            lod_raycast: LodRaycastIndex::new(),
-            loaded_chunks_for_grid: AHashSet::new(),
-            mesh_tx,
-            mesh_rx,
-            world_gen: 1,
-            active_world_gen: Arc::new(AtomicU64::new(1)),
-            urgent_near_active: Arc::new(AtomicUsize::new(0)),
-            mesh_chunk_cache: Arc::new(RwLock::new(AHashMap::new())),
-            spiral_lod0_radius: -1,
-            spiral_lod0_offsets: Vec::new(),
-            spiral_cursor: 0,
-            last_lod0_cam_cp: None,
-            last_evict_state: None,
-            last_lod_scan_state: None,
-            lod_schedule_dirty: true,
-            last_detail_distance: -1,
-            active_lod_tiles: Vec::new(),
-            lod_tiles_dirty: true,
-            chunk_grid_dirty: true,
-            grid_center_cp: ChunkPos::new(0, 0),
-            last_grid_vd: -1,
-            last_grid_rebuild: Instant::now() - Duration::from_secs(10),
-            last_streaming_status: None,
+            streamer: ChunkStreamer::new(),
             last_dim: None,
             has_loaded_world_in_session: false,
             browser_dir,
+            browser_dir_is_world,
             browser_entries: Vec::new(),
             browser_dirty: true,
             folder_world_nav: None,
@@ -318,43 +220,35 @@ impl EditorState {
         }
     }
 
+    #[inline]
+    pub fn camera_chunk_pos(&self) -> ChunkPos {
+        ChunkPos::new(
+            (self.camera.pos.x / 16.0).floor() as i32,
+            (self.camera.pos.z / 16.0).floor() as i32,
+        )
+    }
+
+    #[inline]
+    pub fn mark_chunk_grid_dirty(&mut self) {
+        self.streamer.chunk_grid_dirty = true;
+    }
+
+    #[inline]
+    pub fn world_gen(&self) -> u64 {
+        self.streamer.world_gen()
+    }
+
+    #[inline]
+    pub fn chunk_dirty_rev(&self) -> u64 {
+        self.streamer.chunk_dirty_rev
+    }
+
     /// Returns a human-readable activity string when background chunk/LOD meshing,
     /// spiral scanning, or render-distance grid rebuilding is active.
     pub fn streaming_status(&self) -> Option<String> {
         self.world.as_ref()?;
-        let lod0_active = self.lod0_inflight.len() + self.lod0_priority_queue.len();
-        let lod_active = self.lod_regions_inflight.len();
-        let spiral_active = self.camera.mode != ViewMode::Chunk2D
-            && self.config.detail_distance > 0
-            && self.spiral_cursor < self.spiral_lod0_offsets.len();
-
-        if lod0_active > 0 && lod_active > 0 {
-            return Some(format!(
-                "Processing terrain ({lod0_active} chunks, {lod_active} LOD tiles)..."
-            ));
-        }
-        if lod0_active > 0 {
-            return Some(format!("Processing 3D chunks ({lod0_active} in flight)..."));
-        }
-        if lod_active > 0 {
-            return Some(format!("Processing LOD terrain ({lod_active} tiles)..."));
-        }
-        if spiral_active {
-            let pct = ((self.spiral_cursor as f32
-                / (self.spiral_lod0_offsets.len().max(1) as f32))
-                * 100.0)
-                .clamp(0.0, 99.0) as u32;
-            return Some(format!("Scanning chunks in range ({pct}%)..."));
-        }
-        if self.chunk_grid_dirty {
-            return Some("Rebuilding chunk grid...".to_string());
-        }
-        if let Some((msg, at)) = &self.last_streaming_status
-            && at.elapsed() < Duration::from_millis(300)
-        {
-            return Some(msg.clone());
-        }
-        None
+        self.streamer
+            .streaming_status(self.camera.mode, self.config.detail_distance)
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -434,7 +328,7 @@ impl EditorState {
             let pos = raycast_or_air(
                 world,
                 world.active_dim,
-                Some(&self.lod_raycast),
+                Some(&self.streamer.lod_raycast),
                 ray_origin,
                 ray_dir,
                 max_d,
@@ -446,7 +340,11 @@ impl EditorState {
         }
         let dir = ray_dir.normalize_or(Vec3::NEG_Z);
         let p = ray_origin + dir * 32.0;
-        self.clamp_block_pos_y(IVec3::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32))
+        self.clamp_block_pos_y(IVec3::new(
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        ))
     }
 
     /// Resolves the live opposite corner while drag-creating a selection box.
@@ -496,6 +394,7 @@ impl EditorState {
         if !self.browser_dir.is_dir() {
             self.browser_dir = self.config.resolve_browser_dir();
         }
+        self.browser_dir_is_world = self.browser_dir.join("level.dat").is_file();
         let mut entries = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.browser_dir) {
             for item in rd.flatten() {
@@ -608,17 +507,12 @@ impl EditorState {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| target.display().to_string());
+            let total = nav.worlds.len();
             self.folder_world_nav = Some(FolderWorldNav {
                 current_index: next_idx,
                 ..nav
             });
-            self.set_toast(format!(
-                "[{}/{}] {label}",
-                next_idx + 1,
-                self.folder_world_nav
-                    .as_ref()
-                    .map_or(0, |n| n.worlds.len())
-            ));
+            self.set_toast(format!("[{}/{total}] {label}", next_idx + 1));
         }
     }
 
@@ -660,12 +554,7 @@ impl EditorState {
     pub fn teleport_camera_to(&mut self, pos: Vec3) {
         self.camera.pos = pos;
         self.camera.velocity = Vec3::ZERO;
-        self.spiral_cursor = 0;
-        self.last_lod0_cam_cp = None;
-        self.last_evict_state = None;
-        self.last_lod_scan_state = None;
-        self.lod_schedule_dirty = true;
-        self.chunk_grid_dirty = true;
+        self.streamer.on_camera_teleported();
     }
 
     fn apply_initial_camera_for_world(&mut self, world: &mut World) {
@@ -695,10 +584,7 @@ impl EditorState {
         if let Some(chunk_set) = world.known_chunks.get(&active_dim)
             && !chunk_set.is_empty()
         {
-            let cam_cp = ChunkPos::new(
-                (self.camera.pos.x / 16.0).floor() as i32,
-                (self.camera.pos.z / 16.0).floor() as i32,
-            );
+            let cam_cp = self.camera_chunk_pos();
             let vd = self.config.view_distance.clamp(16, 1024) as i64;
             let has_nearby = chunk_set.iter().any(|cp| {
                 let dx = (cp.cx() - cam_cp.cx()).abs() as i64;
@@ -733,11 +619,14 @@ impl EditorState {
         self.apply_initial_camera_for_world(&mut world);
 
         self.teleport = TeleportToolState::default();
-
         self.selection = SelectionState::default();
         self.selected_chunks.clear();
         self.clone.active_volume = None;
         self.clone.placement_origin = None;
+        self.world_info = None;
+        self.analysis_modal = None;
+        self.hover_hit = None;
+        self.chunk.confirm_prune = false;
         self.nbt.reset_to_world(&world);
         self.last_dim = Some(world.active_dim);
         self.has_loaded_world_in_session = true;
@@ -755,6 +644,12 @@ impl EditorState {
         self.selected_chunks.clear();
         self.clone.active_volume = None;
         self.clone.placement_origin = None;
+        self.nbt = NbtExplorerState::default();
+        self.teleport = TeleportToolState::default();
+        self.world_info = None;
+        self.analysis_modal = None;
+        self.hover_hit = None;
+        self.chunk.confirm_prune = false;
         self.invalidate_all_meshes(renderer);
     }
 
@@ -789,25 +684,7 @@ impl EditorState {
     /// Invalidates distant LOD 1/2/2D tiles only (preserving LOD 0 chunks), used when
     /// transparency sliders finish dragging so distant LOD colors match the updated sliders.
     pub fn invalidate_lod_meshes_only(&mut self, renderer: &mut WorldRenderer) {
-        let keys: Vec<LodRegionKey> = self
-            .lod_regions_meshed
-            .iter()
-            .map(|(&(_, rx8, rz8), &lod)| LodRegionKey { rx8, rz8, lod })
-            .chain(
-                self.lod2d_regions_meshed
-                    .iter()
-                    .map(|&(_, rx8, rz8)| LodRegionKey { rx8, rz8, lod: 3 }),
-            )
-            .collect();
-        for key in keys {
-            renderer.remove_lod_region(&key);
-        }
-        self.lod_regions_meshed.clear();
-        self.lod2d_regions_meshed.clear();
-        self.lod_regions_inflight.clear();
-        self.lod_region_chunks.clear();
-        self.lod_raycast.clear();
-        self.lod_schedule_dirty = true;
+        self.streamer.invalidate_lod_meshes_only(renderer);
     }
 
     /// Returns `(DiffKind, block_a, block_b)` at world coordinate `pos` using only in-memory
@@ -823,16 +700,16 @@ impl EditorState {
         let lx = pos.x.rem_euclid(16) as usize;
         let lz = pos.z.rem_euclid(16) as usize;
 
-        let id_a = if pos.y < world.min_y() || pos.y >= world.max_y() || !world.chunk_exists(dim, cp_a)
-        {
-            BlockStateId::AIR
-        } else if let Some(c) = world.get_loaded_chunk(dim, cp_a) {
-            c.get_block(lx, pos.y, lz)
-        } else {
-            let cache = self.mesh_chunk_cache.read();
-            let c = cache.get(&(dim, cp_a))?;
-            c.get_block(lx, pos.y, lz)
-        };
+        let id_a =
+            if pos.y < world.min_y() || pos.y >= world.max_y() || !world.chunk_exists(dim, cp_a) {
+                BlockStateId::AIR
+            } else if let Some(c) = world.get_loaded_chunk(dim, cp_a) {
+                c.get_block(lx, pos.y, lz)
+            } else {
+                let cache = self.streamer.mesh_chunk_cache.read();
+                let c = cache.get(&(dim, cp_a))?;
+                c.get_block(lx, pos.y, lz)
+            };
 
         let off = self.compare.config.block_offset;
         let pos_b = IVec3::new(pos.x + off[0], pos.y + off[1], pos.z + off[2]);
@@ -866,7 +743,7 @@ impl EditorState {
         let hit_a = raycast_world_with_lod(
             world,
             dim,
-            Some(&self.lod_raycast),
+            Some(&self.streamer.lod_raycast),
             origin,
             dir,
             max_dist,
@@ -967,8 +844,29 @@ impl EditorState {
             if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { f32::INFINITY },
         );
 
+        let step_box = |box_min: IVec3, size: IVec3| -> (f32, Face) {
+            let bx = (box_min.x + if step_sign.x > 0 { size.x } else { 0 }) as f32;
+            let by = (box_min.y + if step_sign.y > 0 { size.y } else { 0 }) as f32;
+            let bz = (box_min.z + if step_sign.z > 0 { size.z } else { 0 }) as f32;
+            let tx = if inv_dir.x.is_finite() { (bx - origin.x) * inv_dir.x } else { f32::INFINITY };
+            let ty = if inv_dir.y.is_finite() { (by - origin.y) * inv_dir.y } else { f32::INFINITY };
+            let tz = if inv_dir.z.is_finite() { (bz - origin.z) * inv_dir.z } else { f32::INFINITY };
+            if tx <= ty && tx <= tz {
+                (tx, if step_sign.x > 0 { Face::West } else { Face::East })
+            } else if ty <= tz {
+                (ty, if step_sign.y > 0 { Face::Down } else { Face::Up })
+            } else {
+                (tz, if step_sign.z > 0 { Face::North } else { Face::South })
+            }
+        };
+
         let mut hit_face = Face::Up;
+        let mut cached_cp_b: Option<ChunkPos> = None;
+        let mut cached_chunk: Option<&Chunk> = None;
+        let mut cached_sy: Option<i32> = None;
+        let mut cached_sec: Option<&mcedit_core::ChunkSection> = None;
         let max_steps = (max_distance.min(512.0) * 2.0) as usize;
+
         for _ in 0..max_steps {
             if t > max_distance {
                 break;
@@ -986,14 +884,30 @@ impl EditorState {
             let by = voxel.y + off_y;
             let bz = voxel.z + off_z;
             let cp_b = ChunkPos::new(bx.div_euclid(16), bz.div_euclid(16));
-            if let Some(chunk) = cache.get(&(dim, cp_b))
-                && by >= min_y_b
-                && by < max_y_b
-            {
+            if cached_cp_b != Some(cp_b) {
+                cached_cp_b = Some(cp_b);
+                cached_chunk = cache.get(&(dim, cp_b)).map(Arc::as_ref);
+                cached_sy = None;
+                cached_sec = None;
+            }
+
+            let Some(chunk) = cached_chunk else {
+                // Skip the entire unloaded 16x16 World B chunk column in one step
+                let col_min_a = IVec3::new(cp_b.cx() * 16 - off_x, min_y_a, cp_b.cz() * 16 - off_z);
+                let (next_t, next_face) =
+                    step_box(col_min_a, IVec3::new(16, max_y_a - min_y_a, 16));
+                t = next_t.max(t + 1e-3);
+                hit_face = next_face;
+                continue;
+            };
+
+            if by >= min_y_b && by < max_y_b {
                 let sy = by.div_euclid(16);
-                if let Some(sec) = chunk.sections.get(&sy)
-                    && !sec.is_all_air()
-                {
+                if cached_sy != Some(sy) {
+                    cached_sy = Some(sy);
+                    cached_sec = chunk.sections.get(&sy).filter(|s| !s.is_all_air());
+                }
+                if let Some(sec) = cached_sec {
                     let b = sec.get_block(
                         bx.rem_euclid(16) as usize,
                         by.rem_euclid(16) as usize,
@@ -1007,36 +921,27 @@ impl EditorState {
                             distance: t,
                         });
                     }
+                    let (next_t, next_face) = step_box(voxel, IVec3::ONE);
+                    t = next_t.max(t + 1e-4);
+                    hit_face = next_face;
+                    continue;
+                } else {
+                    // Empty 16x16x16 air section: jump across the entire section cell at once
+                    let sec_min_a = IVec3::new(
+                        cp_b.cx() * 16 - off_x,
+                        sy * 16 - off_y,
+                        cp_b.cz() * 16 - off_z,
+                    );
+                    let (next_t, next_face) = step_box(sec_min_a, IVec3::splat(16));
+                    t = next_t.max(t + 1e-4);
+                    hit_face = next_face;
+                    continue;
                 }
             }
-            let next_x = if step_sign.x > 0 {
-                (voxel.x + 1) as f32
-            } else {
-                voxel.x as f32
-            };
-            let next_y = if step_sign.y > 0 {
-                (voxel.y + 1) as f32
-            } else {
-                voxel.y as f32
-            };
-            let next_z = if step_sign.z > 0 {
-                (voxel.z + 1) as f32
-            } else {
-                voxel.z as f32
-            };
-            let tx = (next_x - origin.x) * inv_dir.x;
-            let ty = (next_y - origin.y) * inv_dir.y;
-            let tz = (next_z - origin.z) * inv_dir.z;
-            if tx <= ty && tx <= tz {
-                t = tx.max(t + 1e-4);
-                hit_face = if step_sign.x > 0 { Face::West } else { Face::East };
-            } else if ty <= tz {
-                t = ty.max(t + 1e-4);
-                hit_face = if step_sign.y > 0 { Face::Down } else { Face::Up };
-            } else {
-                t = tz.max(t + 1e-4);
-                hit_face = if step_sign.z > 0 { Face::North } else { Face::South };
-            }
+
+            let (next_t, next_face) = step_box(voxel, IVec3::ONE);
+            t = next_t.max(t + 1e-4);
+            hit_face = next_face;
         }
         None
     }
@@ -1057,22 +962,23 @@ impl EditorState {
         };
         let dim = world.active_dim;
         let mut tx = EditTransaction::new("Copy from World B", dim, Some(box_));
-        let changed = copy_from_format_in_box(
-            world,
-            dim,
-            format_b.as_ref(),
-            box_,
+        let copy_opts = mcedit_core::CopyFromFormatOptions {
             block_offset,
             only_differing,
             ignore_properties,
-            &mut tx,
-        );
-        if changed > 0 {
-            tx.commit(world);
-            self.invalidate_box(box_, renderer);
-            self.set_toast(format!("Copied {changed} blocks from World B (Ctrl+Z to undo)."));
-        } else {
-            self.set_toast("No differing blocks found in selection.");
+        };
+        match copy_from_format_in_box(world, dim, format_b.as_ref(), box_, copy_opts, &mut tx) {
+            Ok(changed) if changed > 0 => {
+                tx.commit(world);
+                self.invalidate_box(box_, renderer);
+                self.set_toast(format!("Copied {changed} blocks from World B (Ctrl+Z to undo)."));
+            }
+            Ok(_) => {
+                self.set_toast("No differing blocks found in selection.");
+            }
+            Err(err) => {
+                self.set_toast(format!("Copy from World B failed: {err}"));
+            }
         }
     }
 
@@ -1168,21 +1074,7 @@ impl EditorState {
         };
         self.jobs.spawn_world_job("Saving World", world, move |mut w, prog| {
             prog.set(0, 2, "Relighting modified chunks...");
-            let dim = w.active_dim;
-            let dirty_relight: Vec<ChunkPos> = w
-                .dirty_chunks
-                .iter()
-                .filter_map(|((d, p), oc)| {
-                    if *d == dim && oc.as_ref().is_some_and(|c| c.needs_lighting) {
-                        Some(*p)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !dirty_relight.is_empty() {
-                LightingEngine::relight_chunks(&mut w, dim, &dirty_relight);
-            }
+            relight_dirty_chunks(&mut w);
             prog.set(1, 2, "Writing region files and metadata...");
             let res = w.save_all().map_err(|e| e.to_string());
             JobOutcome::WorldSaved { world: w, result: res }
@@ -1193,14 +1085,9 @@ impl EditorState {
         let Some(world) = &mut self.world else {
             return;
         };
-        if let Some(entry) = world.undo() {
-            let label = entry.label.clone();
-            if let Some(b) = entry.dirty_box {
-                self.invalidate_box(b, renderer);
-            } else {
-                self.invalidate_all_meshes(renderer);
-            }
-            self.set_toast(format!("Undid: {label}"));
+        if let Some(action) = world.undo() {
+            self.invalidate_undo_action(&action, renderer);
+            self.set_toast(format!("Undid: {}", action.label));
         }
     }
 
@@ -1208,14 +1095,27 @@ impl EditorState {
         let Some(world) = &mut self.world else {
             return;
         };
-        if let Some(entry) = world.redo() {
-            let label = entry.label.clone();
-            if let Some(b) = entry.dirty_box {
-                self.invalidate_box(b, renderer);
-            } else {
+        if let Some(action) = world.redo() {
+            self.invalidate_undo_action(&action, renderer);
+            self.set_toast(format!("Redid: {}", action.label));
+        }
+    }
+
+    fn invalidate_undo_action(
+        &mut self,
+        action: &mcedit_core::UndoAction,
+        renderer: &mut WorldRenderer,
+    ) {
+        if let Some(b) = action.dirty_box {
+            self.invalidate_box(b, renderer);
+        } else if let Some((dim, chunks)) = &action.dirty_chunks
+            && self.world.as_ref().is_some_and(|w| w.active_dim == *dim)
+        {
+            if chunks.len() > 256 {
                 self.invalidate_all_meshes(renderer);
+            } else {
+                self.invalidate_chunks_with_neighbors(chunks, renderer);
             }
-            self.set_toast(format!("Redid: {label}"));
         }
     }
 
@@ -1335,71 +1235,38 @@ impl EditorState {
     }
 
     pub fn invalidate_box(&mut self, box_: BoundingBox, renderer: &mut WorldRenderer) {
-        let expanded = box_.expand(1);
-        for cp in expanded.iter_chunks() {
-            self.invalidate_chunk(cp, renderer);
-        }
+        let chunks: Vec<ChunkPos> = box_.expand(1).iter_chunks().collect();
+        self.invalidate_chunks(&chunks, renderer);
     }
 
-    pub fn invalidate_chunk(&mut self, pos: ChunkPos, renderer: &mut WorldRenderer) {
-        renderer.invalidate_chunk(pos);
-        let rx8 = pos.cx().div_euclid(8);
-        let rz8 = pos.cz().div_euclid(8);
-
-        self.lod0_meshed.retain(|(_, p)| *p != pos);
-        self.lod0_inflight.retain(|(_, p)| *p != pos);
-        self.mesh_chunk_cache.write().retain(|(_, p), _| *p != pos);
-        self.lod_regions_meshed
-            .retain(|(_, rx, rz), _| !(*rx == rx8 && *rz == rz8));
-        self.lod2d_regions_meshed
-            .retain(|(_, rx, rz)| !(*rx == rx8 && *rz == rz8));
-        self.lod_regions_inflight
-            .retain(|(_, k)| !(k.rx8 == rx8 && k.rz8 == rz8));
-        self.lod_region_chunks
-            .retain(|(_, k), _| !(k.rx8 == rx8 && k.rz8 == rz8));
-        self.lod_raycast.remove(&(rx8, rz8));
-
-        if let Some(world) = &self.world {
-            let dim = world.active_dim;
-            if !world.chunk_exists(dim, pos) {
-                self.loaded_chunks_for_grid.remove(&(dim, pos));
+    pub fn invalidate_chunks(&mut self, chunks: &[ChunkPos], renderer: &mut WorldRenderer) {
+        if let Some(dim) = self.world.as_ref().map(|w| w.active_dim) {
+            for &cp in chunks {
+                self.separate_entities_cache.remove(&(dim, cp));
             }
         }
-        if !self.lod0_priority_queue.contains(&pos) {
-            self.lod0_priority_queue.push_front(pos);
+        self.streamer
+            .invalidate_chunks(self.world.as_ref(), chunks, renderer);
+    }
+
+    pub fn invalidate_chunks_with_neighbors(
+        &mut self,
+        chunks: &[ChunkPos],
+        renderer: &mut WorldRenderer,
+    ) {
+        let mut expanded: AHashSet<ChunkPos> = AHashSet::with_capacity(chunks.len() * 5);
+        for &cp in chunks {
+            for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                expanded.insert(ChunkPos::new(cp.cx() + dx, cp.cz() + dz));
+            }
         }
-        self.lod_tiles_dirty = true;
-        self.lod_schedule_dirty = true;
-        self.chunk_grid_dirty = true;
+        let list: Vec<ChunkPos> = expanded.into_iter().collect();
+        self.invalidate_chunks(&list, renderer);
     }
 
     pub fn invalidate_all_meshes(&mut self, renderer: &mut WorldRenderer) {
-        self.world_gen = self.world_gen.wrapping_add(1);
-        self.active_world_gen
-            .store(self.world_gen, Ordering::Relaxed);
-        self.urgent_near_active.store(0, Ordering::Relaxed);
-        self.mesh_chunk_cache.write().clear();
         self.separate_entities_cache.clear();
-        mcedit_core::profiler::milestones_reset();
-        while self.mesh_rx.try_recv().is_ok() {}
-        renderer.clear_all_meshes();
-        self.lod0_meshed.clear();
-        self.lod0_surface_only.clear();
-        self.lod0_inflight.clear();
-        self.lod0_priority_queue.clear();
-        self.lod_regions_meshed.clear();
-        self.lod2d_regions_meshed.clear();
-        self.lod_regions_inflight.clear();
-        self.lod_region_chunks.clear();
-        self.lod_raycast.clear();
-        self.loaded_chunks_for_grid.clear();
-        self.spiral_cursor = 0;
-        self.last_lod0_cam_cp = None;
-        self.last_evict_state = None;
-        self.last_lod_scan_state = None;
-        self.lod_schedule_dirty = true;
-        self.lod_tiles_dirty = true;
-        self.chunk_grid_dirty = true;
+        self.streamer.invalidate_all_meshes(renderer);
     }
 
     pub fn poll_background_jobs(&mut self, renderer: &mut WorldRenderer) {
@@ -1442,1290 +1309,36 @@ impl EditorState {
         }
     }
 
-    fn ensure_lod0_spiral(&mut self, lod0_r: i32) {
-        if self.spiral_lod0_radius != lod0_r {
-            self.spiral_lod0_radius = lod0_r;
-            let mut offsets = Vec::new();
-            if lod0_r > 0 {
-                let r2 = lod0_r * lod0_r;
-                for dz in -lod0_r..=lod0_r {
-                    for dx in -lod0_r..=lod0_r {
-                        let d2 = dx * dx + dz * dz;
-                        if d2 <= r2 {
-                            offsets.push((d2, dx, dz));
-                        }
-                    }
-                }
-                offsets.sort_unstable_by_key(|(d2, _, _)| *d2);
-            }
-            self.spiral_lod0_offsets = offsets.into_iter().map(|(_, dx, dz)| (dx, dz)).collect();
-        }
-    }
-
     pub fn request_reschedule(&mut self) {
-        self.lod_schedule_dirty = true;
-        self.spiral_cursor = 0;
-    }
-
-    fn sync_renderer_evictions(&mut self, dim: DimensionId, renderer: &mut WorldRenderer) {
-        let (evicted_lod0, evicted_lods) = renderer.take_evictions();
-        if evicted_lod0.is_empty() && evicted_lods.is_empty() {
-            return;
-        }
-        for cp in evicted_lod0 {
-            self.lod0_surface_only.remove(&(dim, cp));
-            if self.lod0_meshed.remove(&(dim, cp)) {
-                let rx8 = cp.cx().div_euclid(8);
-                let rz8 = cp.cz().div_euclid(8);
-                let covered_by_lod = self.lod_regions_meshed.contains_key(&(dim, rx8, rz8))
-                    || self.lod2d_regions_meshed.contains(&(dim, rx8, rz8));
-                if !covered_by_lod && self.loaded_chunks_for_grid.remove(&(dim, cp)) {
-                    self.chunk_grid_dirty = true;
-                }
-            }
-        }
-        for key in evicted_lods {
-            if key.lod == 3 {
-                self.lod2d_regions_meshed.remove(&(dim, key.rx8, key.rz8));
-            } else if self.lod_regions_meshed.get(&(dim, key.rx8, key.rz8)) == Some(&key.lod) {
-                self.lod_regions_meshed.remove(&(dim, key.rx8, key.rz8));
-                self.lod_raycast.remove(&(key.rx8, key.rz8));
-            }
-            if let Some(chunks) = self.lod_region_chunks.remove(&(dim, key)) {
-                for cp in chunks {
-                    if !self.lod0_meshed.contains(&(dim, cp))
-                        && self.loaded_chunks_for_grid.remove(&(dim, cp))
-                    {
-                        self.chunk_grid_dirty = true;
-                    }
-                }
-            }
-        }
+        self.streamer.request_reschedule();
     }
 
     pub fn pump_chunk_meshing(&mut self, device: &wgpu::Device, renderer: &mut WorldRenderer) {
-        let cam_cp = ChunkPos::new(
-            (self.camera.pos.x / 16.0).floor() as i32,
-            (self.camera.pos.z / 16.0).floor() as i32,
+        let ctx = StreamContext {
+            config: &self.config,
+            camera: &self.camera,
+            compare: &self.compare,
+            registry: &self.registry,
+            lod_colors: &self.lod_colors,
+        };
+        let jobs_busy = self.jobs.is_busy();
+        self.streamer.pump(
+            device,
+            renderer,
+            &mut self.world,
+            &ctx,
+            jobs_busy,
+            &mut self.last_dim,
         );
-        renderer.set_camera_chunk(cam_cp);
-        renderer.diff_params = self.compare.config.shader_params();
 
-        // 1. Drain completed async meshes from rayon with a 4ms frame time budget so
-        //    bursts of nearby 8x8 chunks appear on screen immediately in a single frame.
-        let upload_start = Instant::now();
-        let mut uploaded_any = false;
-        let cmp_active = self.compare.is_active();
-        let cmp_cfg_cur = self.compare.config;
-        while upload_start.elapsed() < Duration::from_millis(4) {
-            let Ok(result) = self.mesh_rx.try_recv() else {
-                break;
-            };
-            match result {
-                MeshTaskResult::Lod0Chunk {
-                    world_gen,
-                    dim,
-                    pos,
-                    mesh,
-                    loaded_clean,
-                } => {
-                    if world_gen != self.world_gen {
-                        continue;
-                    }
-                    uploaded_any = true;
-                    self.lod0_inflight.remove(&(dim, pos));
-                    let exists_in_b = cmp_active
-                        && self.compare.world_b.as_ref().is_some_and(|wb| {
-                            wb.any_chunk_overlapping_a(dim, pos, &cmp_cfg_cur)
-                        });
-                    if let Some(world) = &mut self.world
-                        && world.active_dim == dim
-                        && (world.chunk_exists(dim, pos) || exists_in_b)
-                    {
-                        if let Some(clean_chunk) = loaded_clean {
-                            world.insert_loaded_clean_chunk(dim, *clean_chunk);
-                        }
-                        renderer.upload_section(
-                            device,
-                            SectionMeshKey {
-                                chunk: pos,
-                                section_y: i32::MIN,
-                                lod: 0,
-                            },
-                            mesh,
-                        );
-                        self.lod0_meshed.insert((dim, pos));
-                        if self.loaded_chunks_for_grid.insert((dim, pos)) {
-                            self.chunk_grid_dirty = true;
-                        }
-                    }
-                }
-                MeshTaskResult::Lod0Aborted {
-                    world_gen,
-                    dim,
-                    pos,
-                } => {
-                    if world_gen != self.world_gen {
-                        continue;
-                    }
-                    self.lod0_inflight.remove(&(dim, pos));
-                }
-                MeshTaskResult::LodRegion {
-                    world_gen,
-                    dim,
-                    key,
-                    mesh,
-                    occupancy,
-                    covered_chunks,
-                } => {
-                    if world_gen != self.world_gen {
-                        continue;
-                    }
-                    uploaded_any = true;
-                    self.lod_regions_inflight.remove(&(dim, key));
-                    if self.world.as_ref().is_some_and(|w| w.active_dim == dim) {
-                        if key.lod == 3 {
-                            self.lod2d_regions_meshed.insert((dim, key.rx8, key.rz8));
-                        } else {
-                            if let Some(&old_lod) =
-                                self.lod_regions_meshed.get(&(dim, key.rx8, key.rz8))
-                                && old_lod != key.lod
-                            {
-                                let old_key = LodRegionKey {
-                                    rx8: key.rx8,
-                                    rz8: key.rz8,
-                                    lod: old_lod,
-                                };
-                                renderer.remove_lod_region(&old_key);
-                                self.lod_region_chunks.remove(&(dim, old_key));
-                            }
-                            self.lod_regions_meshed
-                                .insert((dim, key.rx8, key.rz8), key.lod);
-                            if let Some(occ) = occupancy {
-                                self.lod_raycast.insert((key.rx8, key.rz8), occ);
-                            }
-                        }
-                        renderer.upload_lod_region(device, key, &mesh);
-                        for &cp in &covered_chunks {
-                            if self.loaded_chunks_for_grid.insert((dim, cp)) {
-                                self.chunk_grid_dirty = true;
-                            }
-                        }
-                        self.lod_region_chunks.insert((dim, key), covered_chunks);
-                    }
-                }
-            }
-        }
-
-        // 2. Check active world & dimension transitions
-        let vd = self.config.view_distance.clamp(2, 1024);
-        if (cam_cp.cx() - self.grid_center_cp.cx())
-            .abs()
-            .max((cam_cp.cz() - self.grid_center_cp.cz()).abs())
-            >= 2
-            || self.last_grid_vd != vd
-        {
-            self.grid_center_cp = cam_cp;
-            self.last_grid_vd = vd;
-            self.chunk_grid_dirty = true;
-        }
-
-        // While a background job owns `self.world`, keep existing GPU meshes and chunk grid intact.
-        if self.jobs.is_busy() {
-            return;
-        }
-
-        let Some(dim) = self.world.as_ref().map(|w| w.active_dim) else {
-            if self.chunk_grid_dirty {
-                renderer.set_chunk_grid(device, None);
-                self.chunk_grid_dirty = false;
-            }
-            return;
-        };
-        if self.last_dim != Some(dim) {
-            self.last_dim = Some(dim);
-            self.invalidate_all_meshes(renderer);
-        }
-        self.sync_renderer_evictions(dim, renderer);
-
-        let cam_r8 = (cam_cp.cx().div_euclid(8), cam_cp.cz().div_euclid(8));
-        let detail_r = self.config.detail_distance.clamp(0, 128).min(vd);
-        let reg_r = (vd + 7) / 8 + 1;
-        let is_2d = self.camera.mode == ViewMode::Chunk2D;
-
-        let detail_changed = self.last_detail_distance != detail_r;
-        self.last_detail_distance = detail_r;
-        self.ensure_lod0_spiral(detail_r);
-        if detail_changed || self.last_lod0_cam_cp != Some(cam_cp) {
-            self.spiral_cursor = 0;
-            self.last_lod0_cam_cp = Some(cam_cp);
-        }
-
-        if self.lod_tiles_dirty
-            && let Some(world) = &self.world
-        {
-            self.lod_tiles_dirty = false;
-            self.lod_schedule_dirty = true;
-            let mut tile_set = AHashSet::new();
-            for cp in world.list_chunks(dim) {
-                tile_set.insert((cp.cx().div_euclid(8), cp.cz().div_euclid(8)));
-            }
-            if self.compare.is_active()
-                && let Some(wb) = &self.compare.world_b
-                && let Some(b_chunks) = wb.known_chunks.get(&dim)
-            {
-                let cmp_cfg = self.compare.config;
-                for &cp_b in b_chunks {
-                    let (min_ax, max_ax, min_az, max_az) = cmp_cfg.world_a_chunk_bounds_for_b(cp_b);
-                    for az in min_az..=max_az {
-                        for ax in min_ax..=max_ax {
-                            tile_set.insert((ax.div_euclid(8), az.div_euclid(8)));
-                        }
-                    }
-                }
-            }
-            self.active_lod_tiles = tile_set.into_iter().collect();
-        }
-
-        // 3. Evict out-of-range LOD 0 chunks and far LOD super-regions ONLY when camera chunk or distance config changes
-        let evict_state = (dim, cam_cp, detail_r, vd, is_2d);
-        if self.last_evict_state != Some(evict_state) {
-            self.last_evict_state = Some(evict_state);
-
-            if !is_2d {
-                let to_evict_lod0: Vec<ChunkPos> = self
-                    .lod0_meshed
-                    .iter()
-                    .filter_map(|&(d, cp)| {
-                        if d != dim {
-                            return None;
-                        }
-                        let dx = cp.cx() - cam_cp.cx();
-                        let dz = cp.cz() - cam_cp.cz();
-                        let out_of_range = if detail_r == 0 {
-                            true
-                        } else if detail_changed {
-                            dx * dx + dz * dz > detail_r * detail_r
-                        } else {
-                            dx.abs().max(dz.abs()) > detail_r + 2
-                        };
-                        if out_of_range { Some(cp) } else { None }
-                    })
-                    .collect();
-                if !to_evict_lod0.is_empty() {
-                    for cp in to_evict_lod0 {
-                        renderer.remove_chunk_lod0_only(cp);
-                        self.lod0_meshed.remove(&(dim, cp));
-                        self.lod0_surface_only.remove(&(dim, cp));
-                    }
-                    self.lod_schedule_dirty = true;
-                }
-            }
-
-            let reg_evict_r = reg_r + 2;
-            let to_evict_regs: Vec<LodRegionKey> = self
-                .lod_regions_meshed
-                .iter()
-                .filter_map(|(&(d, rx8, rz8), &lod)| {
-                    if d == dim
-                        && (rx8 - cam_r8.0).abs().max((rz8 - cam_r8.1).abs()) > reg_evict_r
-                    {
-                        Some(LodRegionKey { rx8, rz8, lod })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !to_evict_regs.is_empty() {
-                for key in to_evict_regs {
-                    renderer.remove_lod_region(&key);
-                    self.lod_regions_meshed.remove(&(dim, key.rx8, key.rz8));
-                    self.lod_raycast.remove(&(key.rx8, key.rz8));
-                    if let Some(chunks) = self.lod_region_chunks.remove(&(dim, key)) {
-                        for cp in chunks {
-                            if !self.lod0_meshed.contains(&(dim, cp)) {
-                                self.loaded_chunks_for_grid.remove(&(dim, cp));
-                                self.chunk_grid_dirty = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some(world) = &self.world else {
-            return;
-        };
-        let compare_ctx = if self.compare.is_active() {
-            self.compare
-                .world_b
-                .as_ref()
-                .map(|wb| (wb.format.clone(), wb.chunk_cache.clone(), self.compare.config))
-        } else {
-            None
-        };
-        let compare_wb_ref = if self.compare.is_active() {
-            self.compare.world_b.as_ref()
-        } else {
-            None
-        };
-        let cmp_cfg_live = self.compare.config;
-        let chunk_exists_union = |cp: ChunkPos| -> bool {
-            world.chunk_exists(dim, cp)
-                || compare_wb_ref
-                    .is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg_live))
-        };
-
-        // 4. Schedule LOD 0 full-3D chunks completely off the main thread (when detail_r > 0).
-        //    Tier 1: Immediate 8x8 / 9x9 area around the player (`dx, dz in -4..=4`) + edited priority chunks
-        //            ALWAYS load first in small 8-chunk concentric rings and preempt any outer-ring work.
-        //    Tier 2: Outer spiral (`d2 > 16..detail_r^2`) streams outward once the immediate 8x8 area is 100% loaded.
-        let mut near_area_pending = false;
-        if !is_2d && detail_r > 0 {
-            // Upgrade any distant surface-only chunks to full underground meshing when
-            // the player flies within 16 chunks of them or descends below Y=40.
-            if !self.lod0_surface_only.is_empty() {
-                let cam_underground = self.camera.pos.y <= 40.0;
-                let to_upgrade: Vec<ChunkPos> = self
-                    .lod0_surface_only
-                    .iter()
-                    .filter_map(|&(d, cp)| {
-                        if d != dim {
-                            return None;
-                        }
-                        if cam_underground {
-                            return Some(cp);
-                        }
-                        let dx = cp.cx() - cam_cp.cx();
-                        let dz = cp.cz() - cam_cp.cz();
-                        if dx * dx + dz * dz <= 16 * 16 {
-                            Some(cp)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for cp in to_upgrade {
-                    self.lod0_surface_only.remove(&(dim, cp));
-                    self.lod0_meshed.remove(&(dim, cp));
-                    self.lod0_priority_queue.push_back(cp);
-                }
-            }
-
-            let mut urgent_targets: Vec<ChunkPos> = Vec::new();
-            while let Some(cp) = self.lod0_priority_queue.pop_front() {
-                if chunk_exists_union(cp)
-                    && !self.lod0_meshed.contains(&(dim, cp))
-                    && !self.lod0_inflight.contains(&(dim, cp))
-                    && !urgent_targets.contains(&cp)
-                {
-                    urgent_targets.push(cp);
-                }
-            }
-
-            // Always check the immediate 8x8 / 9x9 area (`dx.abs() <= 4 && dz.abs() <= 4`) in radial order
-            for &(dx, dz) in &self.spiral_lod0_offsets {
-                if dx * dx + dz * dz > 32 {
-                    break;
-                }
-                if dx.abs() <= 4 && dz.abs() <= 4 {
-                    let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
-                    if chunk_exists_union(cp) && !self.lod0_meshed.contains(&(dim, cp)) {
-                        near_area_pending = true;
-                        if !self.lod0_inflight.contains(&(dim, cp)) && !urgent_targets.contains(&cp)
-                        {
-                            urgent_targets.push(cp);
-                        }
-                    }
-                }
-            }
-
-            {
-                use mcedit_core::profiler::{Milestone, milestone_mark};
-                if !self.lod0_meshed.is_empty() {
-                    milestone_mark(Milestone::FirstChunk);
-                    if !near_area_pending {
-                        milestone_mark(Milestone::Near8x8);
-                        if self.spiral_cursor >= self.spiral_lod0_offsets.len()
-                            && self.lod0_inflight.is_empty()
-                        {
-                            milestone_mark(Milestone::FullDetail);
-                        }
-                    }
-                }
-            }
-
-            let mut batches_to_spawn: Vec<(Vec<ChunkPos>, bool)> = Vec::new();
-            if !urgent_targets.is_empty() {
-                for sub in urgent_targets.chunks(8) {
-                    batches_to_spawn.push((sub.to_vec(), true));
-                }
-            } else if !near_area_pending && self.lod0_inflight.len() < 96 {
-                // If VRAM is near its limit and no LOD regions remain to evict, only schedule
-                // outer LOD 0 chunks that are strictly closer than the furthest loaded LOD 0 chunk.
-                let lod0_vram_cap_d2 =
-                    if renderer.is_vram_near_limit() && !renderer.has_lod_regions() {
-                        renderer.furthest_lod0_dist_sq()
-                    } else {
-                        None
-                    };
-                let max_new = (96 - self.lod0_inflight.len()).min(32);
-                let mut outer_targets: Vec<ChunkPos> = Vec::with_capacity(max_new);
-                let mut scanned_this_frame = 0usize;
-                while outer_targets.len() < max_new
-                    && self.spiral_cursor < self.spiral_lod0_offsets.len()
-                    && scanned_this_frame < 8192
-                {
-                    let (dx, dz) = self.spiral_lod0_offsets[self.spiral_cursor];
-                    if let Some(max_d2) = lod0_vram_cap_d2 {
-                        let cand_d2 = (dx as i64) * (dx as i64) + (dz as i64) * (dz as i64);
-                        if cand_d2 + 16 >= max_d2 {
-                            break;
-                        }
-                    }
-                    self.spiral_cursor += 1;
-                    scanned_this_frame += 1;
-                    let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
-                    if chunk_exists_union(cp)
-                        && !self.lod0_meshed.contains(&(dim, cp))
-                        && !self.lod0_inflight.contains(&(dim, cp))
-                    {
-                        outer_targets.push(cp);
-                    }
-                }
-                for sub in outer_targets.chunks(16) {
-                    batches_to_spawn.push((sub.to_vec(), false));
-                }
-            }
-
-            for (batch_targets, is_urgent) in batches_to_spawn {
-                let mut dirty_overrides: AHashMap<ChunkPos, Option<Arc<Chunk>>> = AHashMap::new();
-                for &cp in &batch_targets {
-                    self.lod0_inflight.insert((dim, cp));
-                    for neighbor in [
-                        cp,
-                        ChunkPos::new(cp.cx() + 1, cp.cz()),
-                        ChunkPos::new(cp.cx() - 1, cp.cz()),
-                        ChunkPos::new(cp.cx(), cp.cz() + 1),
-                        ChunkPos::new(cp.cx(), cp.cz() - 1),
-                    ] {
-                        if let Some(dirty_opt) = world.dirty_chunks.get(&(dim, neighbor)) {
-                            dirty_overrides
-                                .entry(neighbor)
-                                .or_insert_with(|| dirty_opt.as_ref().cloned().map(Arc::new));
-                        }
-                    }
-                }
-
-                if is_urgent {
-                    self.urgent_near_active
-                        .fetch_add(batch_targets.len(), Ordering::Relaxed);
-                }
-
-                let format_arc = world.format.clone();
-                let reg_arc = self.registry.clone();
-                let cache_arc = self.mesh_chunk_cache.clone();
-                let tx = self.mesh_tx.clone();
-                let task_gen = self.world_gen;
-                let active_gen = self.active_world_gen.clone();
-                let urgent_near = self.urgent_near_active.clone();
-                let cmp_batch = compare_ctx.clone();
-                let mesh_opts = MeshOptions {
-                    fast_leaves: self.config.fast_leaves,
-                    rough_graphics: self.config.rough_graphics,
-                    show_hidden_ores: self.config.show_hidden_ores,
-                    hide_barriers: !self.config.show_barriers,
-                    cull_underground: false,
-                };
-                let cam_above_ground = self.camera.pos.y > 40.0;
-                let batch_cull_flags: Vec<(ChunkPos, bool)> = batch_targets
-                    .iter()
-                    .map(|&cp| {
-                        let dx = cp.cx() - cam_cp.cx();
-                        let dz = cp.cz() - cam_cp.cz();
-                        let cull_ug = cmp_batch.is_none()
-                            && !is_urgent
-                            && dim == DimensionId::Overworld
-                            && cam_above_ground
-                            && !self.config.show_hidden_ores
-                            && dx * dx + dz * dz > 16 * 16;
-                        if cull_ug {
-                            self.lod0_surface_only.insert((dim, cp));
-                        } else {
-                            self.lod0_surface_only.remove(&(dim, cp));
-                        }
-                        (cp, cull_ug)
-                    })
-                    .collect();
-
-                rayon::spawn(move || {
-                    let abort_batch = |targets: &[ChunkPos]| {
-                        if is_urgent {
-                            urgent_near.fetch_sub(targets.len(), Ordering::Relaxed);
-                        }
-                        if active_gen.load(Ordering::Relaxed) == task_gen {
-                            for &cp in targets {
-                                let _ = tx.send(MeshTaskResult::Lod0Aborted {
-                                    world_gen: task_gen,
-                                    dim,
-                                    pos: cp,
-                                });
-                            }
-                        }
-                    };
-
-                    if active_gen.load(Ordering::Relaxed) != task_gen
-                        || (!is_urgent && urgent_near.load(Ordering::Relaxed) > 0)
-                    {
-                        abort_batch(&batch_targets);
-                        return;
-                    }
-
-                    // Collect unique chunks (targets + 4 cardinal neighbors) that are neither
-                    // in `dirty_overrides` nor already cached in `mesh_chunk_cache`.
-                    let mut needed: Vec<ChunkPos> = Vec::with_capacity(batch_targets.len() * 5);
-                    {
-                        let cache_r = cache_arc.read();
-                        for &cp in &batch_targets {
-                            for neighbor in [
-                                cp,
-                                ChunkPos::new(cp.cx() + 1, cp.cz()),
-                                ChunkPos::new(cp.cx() - 1, cp.cz()),
-                                ChunkPos::new(cp.cx(), cp.cz() + 1),
-                                ChunkPos::new(cp.cx(), cp.cz() - 1),
-                            ] {
-                                if !dirty_overrides.contains_key(&neighbor)
-                                    && !cache_r.contains_key(&(dim, neighbor))
-                                    && !needed.contains(&neighbor)
-                                {
-                                    needed.push(neighbor);
-                                }
-                            }
-                        }
-                    }
-
-                    if !needed.is_empty() {
-                        let use_exact_reg = cmp_batch.is_some();
-                        let loaded_from_disk: Vec<(ChunkPos, Arc<Chunk>)> = needed
-                            .into_par_iter()
-                            .filter_map(|p| {
-                                if active_gen.load(Ordering::Relaxed) != task_gen
-                                    || (!is_urgent && urgent_near.load(Ordering::Relaxed) > 0)
-                                {
-                                    return None;
-                                }
-                                if let Some(existing) = cache_arc.read().get(&(dim, p)).cloned() {
-                                    return Some((p, existing));
-                                }
-                                if use_exact_reg {
-                                    format_arc
-                                        .load_chunk_with_registry(dim, p, &reg_arc)
-                                        .ok()
-                                        .flatten()
-                                        .map(|c| (p, Arc::new(c)))
-                                } else {
-                                    let reg = reg_arc.read();
-                                    format_arc
-                                        .load_chunk_readonly(dim, p, &reg)
-                                        .ok()
-                                        .flatten()
-                                        .map(|c| (p, Arc::new(c)))
-                                }
-                            })
-                            .collect();
-
-                        if !loaded_from_disk.is_empty() {
-                            let mut cache_w = cache_arc.write();
-                            if cache_w.len() > 8192 {
-                                cache_w.clear();
-                            }
-                            for (p, arc_c) in loaded_from_disk {
-                                cache_w.insert((dim, p), arc_c);
-                            }
-                        }
-                    }
-
-                    // If Compare mode is active, load World B's overlapping chunks + neighbors in parallel
-                    if let Some((fmt_b, cache_b, cmp_cfg)) = &cmp_batch {
-                        let mut needed_b: Vec<ChunkPos> = Vec::with_capacity(batch_targets.len() * 6);
-                        {
-                            let cb_r = cache_b.read();
-                            for &cp in &batch_targets {
-                                for p_b in CompareWorldBSnapshot::needed_chunks(cp, cmp_cfg.block_offset)
-                                {
-                                    if !cb_r.contains_key(&(dim, p_b)) && !needed_b.contains(&p_b) {
-                                        needed_b.push(p_b);
-                                    }
-                                }
-                            }
-                        }
-                        if !needed_b.is_empty() {
-                            let loaded_b: Vec<(ChunkPos, Arc<Chunk>)> = needed_b
-                                .into_par_iter()
-                                .filter_map(|p_b| {
-                                    if active_gen.load(Ordering::Relaxed) != task_gen
-                                        || (!is_urgent && urgent_near.load(Ordering::Relaxed) > 0)
-                                    {
-                                        return None;
-                                    }
-                                    if let Some(existing) = cache_b.read().get(&(dim, p_b)).cloned()
-                                    {
-                                        return Some((p_b, existing));
-                                    }
-                                    fmt_b
-                                        .load_chunk_with_registry(dim, p_b, &reg_arc)
-                                        .ok()
-                                        .flatten()
-                                        .map(|c| (p_b, Arc::new(c)))
-                                })
-                                .collect();
-                            if !loaded_b.is_empty() {
-                                let mut cb_w = cache_b.write();
-                                if cb_w.len() > 8192 {
-                                    cb_w.clear();
-                                }
-                                for (p_b, arc_c) in loaded_b {
-                                    cb_w.insert((dim, p_b), arc_c);
-                                }
-                            }
-                        }
-                    }
-
-                    if active_gen.load(Ordering::Relaxed) != task_gen
-                        || (!is_urgent && urgent_near.load(Ordering::Relaxed) > 0)
-                    {
-                        abort_batch(&batch_targets);
-                        return;
-                    }
-
-                    batch_cull_flags.into_par_iter().for_each(|(cp, cull_ug)| {
-                        if active_gen.load(Ordering::Relaxed) != task_gen {
-                            if is_urgent {
-                                urgent_near.fetch_sub(1, Ordering::Relaxed);
-                            }
-                            return;
-                        }
-                        if !is_urgent && urgent_near.load(Ordering::Relaxed) > 0 {
-                            let _ = tx.send(MeshTaskResult::Lod0Aborted {
-                                world_gen: task_gen,
-                                dim,
-                                pos: cp,
-                            });
-                            return;
-                        }
-
-                        let fetch_a = |p: ChunkPos| -> Option<Arc<Chunk>> {
-                            if let Some(dirty_opt) = dirty_overrides.get(&p) {
-                                return dirty_opt.clone();
-                            }
-                            cache_arc.read().get(&(dim, p)).cloned()
-                        };
-
-                        if let Some((_, cache_b, cmp_cfg)) = &cmp_batch {
-                            let center_a = fetch_a(cp);
-                            let snap_b = CompareWorldBSnapshot::from_fetcher(
-                                cp,
-                                cmp_cfg.block_offset,
-                                |p_b| cache_b.read().get(&(dim, p_b)).cloned(),
-                            );
-                            if center_a.is_none()
-                                && snap_b.as_ref().is_none_or(|sb| !sb.has_interior())
-                            {
-                                if is_urgent {
-                                    urgent_near.fetch_sub(1, Ordering::Relaxed);
-                                }
-                                let _ = tx.send(MeshTaskResult::Lod0Chunk {
-                                    world_gen: task_gen,
-                                    dim,
-                                    pos: cp,
-                                    mesh: SectionMeshData::default(),
-                                    loaded_clean: None,
-                                });
-                                return;
-                            }
-                            let loaded_clean = if !dirty_overrides.contains_key(&cp) {
-                                center_a.as_ref().map(|c| Box::new((**c).clone()))
-                            } else {
-                                None
-                            };
-                            let snap_a = center_a.map(|center| ChunkNeighborSnapshot {
-                                center,
-                                east: fetch_a(ChunkPos::new(cp.cx() + 1, cp.cz())),
-                                west: fetch_a(ChunkPos::new(cp.cx() - 1, cp.cz())),
-                                south: fetch_a(ChunkPos::new(cp.cx(), cp.cz() + 1)),
-                                north: fetch_a(ChunkPos::new(cp.cx(), cp.cz() - 1)),
-                            });
-                            let mut opts = mesh_opts;
-                            opts.cull_underground = cull_ug;
-                            let mesh = {
-                                let reg = reg_arc.read();
-                                mesh_chunk_compare(
-                                    cp,
-                                    snap_a.as_ref(),
-                                    snap_b.as_ref(),
-                                    &reg,
-                                    opts,
-                                    *cmp_cfg,
-                                )
-                            };
-                            if is_urgent {
-                                urgent_near.fetch_sub(1, Ordering::Relaxed);
-                            }
-                            let _ = tx.send(MeshTaskResult::Lod0Chunk {
-                                world_gen: task_gen,
-                                dim,
-                                pos: cp,
-                                mesh,
-                                loaded_clean,
-                            });
-                            return;
-                        }
-
-                        let Some(center) = fetch_a(cp) else {
-                            if is_urgent {
-                                urgent_near.fetch_sub(1, Ordering::Relaxed);
-                            }
-                            let _ = tx.send(MeshTaskResult::Lod0Chunk {
-                                world_gen: task_gen,
-                                dim,
-                                pos: cp,
-                                mesh: SectionMeshData::default(),
-                                loaded_clean: None,
-                            });
-                            return;
-                        };
-                        let east = fetch_a(ChunkPos::new(cp.cx() + 1, cp.cz()));
-                        let west = fetch_a(ChunkPos::new(cp.cx() - 1, cp.cz()));
-                        let south = fetch_a(ChunkPos::new(cp.cx(), cp.cz() + 1));
-                        let north = fetch_a(ChunkPos::new(cp.cx(), cp.cz() - 1));
-
-                        let loaded_clean = if !dirty_overrides.contains_key(&cp) {
-                            Some(Box::new((*center).clone()))
-                        } else {
-                            None
-                        };
-                        let snap = ChunkNeighborSnapshot {
-                            center,
-                            east,
-                            west,
-                            south,
-                            north,
-                        };
-                        let mut opts = mesh_opts;
-                        opts.cull_underground = cull_ug;
-                        let mesh = {
-                            let reg = reg_arc.read();
-                            mesh_chunk_full(&snap, &reg, opts)
-                        };
-                        if is_urgent {
-                            urgent_near.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        let _ = tx.send(MeshTaskResult::Lod0Chunk {
-                            world_gen: task_gen,
-                            dim,
-                            pos: cp,
-                            mesh,
-                            loaded_clean,
-                        });
-                    });
-                });
-            }
-        }
-
-        // 5. Schedule true-3D 8x8-chunk LOD super-regions across active_lod_tiles (supports VD up to 1024 in O(non_empty_tiles)!)
-        //    In 3D mode, never schedule LOD 1/2 tasks while the immediate 8x8 area around the player (`near_area_pending`)
-        //    is still loading, so 100% of CPU threads finish the player's surroundings first!
-        let lod_scan_state = (dim, cam_r8, detail_r, vd, is_2d);
-        if self.last_lod_scan_state != Some(lod_scan_state) {
-            self.last_lod_scan_state = Some(lod_scan_state);
-            self.lod_schedule_dirty = true;
-        }
-        if self.lod_schedule_dirty
-            && (is_2d || !near_area_pending)
-            && self.lod_regions_inflight.len() < 16
-            && !self.active_lod_tiles.is_empty()
-        {
-            let min_y = world.min_y();
-            let max_y = world.max_y();
-            let lod1_limit = (detail_r + 32).max(40);
-            let detail_r2 = detail_r * detail_r;
-            let vram_near_limit = renderer.is_vram_near_limit();
-            let furthest_lod_d2 = if vram_near_limit {
-                renderer.furthest_lod_dist_sq(is_2d)
-            } else {
-                None
-            };
-            // If VRAM is already full of LOD 0 chunks (no LOD regions left), skip scheduling
-            // LOD regions until VRAM frees up or the camera moves.
-            let vram_full_without_lods = vram_near_limit && furthest_lod_d2.is_none();
-
-            let mut candidates: Vec<(i32, i32, i32, u8, u8)> = Vec::new();
-            if !vram_full_without_lods {
-                for &(rx8, rz8) in &self.active_lod_tiles {
-                    let center_cx = rx8 * 8 + 4;
-                    let center_cz = rz8 * 8 + 4;
-                    let dx_i64 = (center_cx - cam_cp.cx()) as i64;
-                    let dz_i64 = (center_cz - cam_cp.cz()) as i64;
-                    let cand_d2 = dx_i64 * dx_i64 + dz_i64 * dz_i64;
-                    // When VRAM is near its limit, only schedule tiles strictly closer than
-                    // the furthest currently loaded LOD tile (with ~16-chunk hysteresis) so we
-                    // never thrash by evicting and re-scheduling the same horizon tiles.
-                    if let Some(max_d2) = furthest_lod_d2
-                        && cand_d2 + 256 >= max_d2
-                    {
-                        continue;
-                    }
-                    let dist_chunks = ((dx_i64 as f32).hypot(dz_i64 as f32)) as i32;
-                    if !is_2d && dist_chunks > vd + 8 {
-                        continue;
-                    }
-                    // In 3D mode, if the furthest corner of this 8x8 tile is strictly within detail_r,
-                    // all chunks in this tile are inside the LOD 0 detail radius — never schedule redundant LOD 1/2!
-                    if !is_2d && detail_r > 0 {
-                        let max_dx = (rx8 * 8 - cam_cp.cx())
-                            .abs()
-                            .max((rx8 * 8 + 7 - cam_cp.cx()).abs());
-                        let max_dz = (rz8 * 8 - cam_cp.cz())
-                            .abs()
-                            .max((rz8 * 8 + 7 - cam_cp.cz()).abs());
-                        if max_dx * max_dx + max_dz * max_dz <= detail_r2 {
-                            continue;
-                        }
-                    }
-                    let (desired_lod, step) = if is_2d {
-                        let s = if dist_chunks > 64 { 2u8 } else { 1u8 };
-                        (3u8, s)
-                    } else if dist_chunks <= lod1_limit {
-                        (1u8, 2u8)
-                    } else {
-                        (2u8, 4u8)
-                    };
-                    let key = LodRegionKey {
-                        rx8,
-                        rz8,
-                        lod: desired_lod,
-                    };
-                    let already_done = if is_2d {
-                        self.lod2d_regions_meshed.contains(&(dim, rx8, rz8))
-                    } else {
-                        self.lod_regions_meshed.get(&(dim, rx8, rz8)) == Some(&desired_lod)
-                    };
-                    if !already_done && !self.lod_regions_inflight.contains(&(dim, key)) {
-                        candidates.push((dist_chunks, rx8, rz8, desired_lod, step));
-                    }
-                }
-            }
-            candidates.sort_unstable_by_key(|c| c.0);
-            let total_candidates = candidates.len();
-
-            let mut dispatched = 0usize;
-            for (_, rx8, rz8, desired_lod, step) in candidates {
-                if dispatched >= 4 || self.lod_regions_inflight.len() >= 16 {
-                    break;
-                }
-                let key = LodRegionKey {
-                    rx8,
-                    rz8,
-                    lod: desired_lod,
-                };
-
-                let mut tile_chunks: Vec<(ChunkPos, Option<Arc<Chunk>>, bool, bool)> = Vec::new();
-                for lz in 0..8 {
-                    for lx in 0..8 {
-                        let cp = ChunkPos::new(rx8 * 8 + lx, rz8 * 8 + lz);
-                        let in_a = world.chunk_exists(dim, cp);
-                        let in_b = compare_wb_ref
-                            .is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg_live));
-                        if in_a || in_b {
-                            let override_chunk = if in_a {
-                                world
-                                    .dirty_chunks
-                                    .get(&(dim, cp))
-                                    .and_then(|o| o.as_ref().cloned().map(Arc::new))
-                            } else {
-                                None
-                            };
-                            tile_chunks.push((cp, override_chunk, in_a, in_b));
-                        }
-                    }
-                }
-
-                if tile_chunks.is_empty() {
-                    if is_2d {
-                        self.lod2d_regions_meshed.insert((dim, rx8, rz8));
-                    } else {
-                        self.lod_regions_meshed.insert((dim, rx8, rz8), desired_lod);
-                    }
-                    continue;
-                }
-
-                let mut b_tile_chunks: Vec<ChunkPos> = Vec::new();
-                if let Some(wb) = compare_wb_ref {
-                    let [off_x, _, off_z] = cmp_cfg_live.block_offset;
-                    let min_bx = (rx8 * 128 + off_x).div_euclid(16);
-                    let max_bx = (rx8 * 128 + 127 + off_x).div_euclid(16);
-                    let min_bz = (rz8 * 128 + off_z).div_euclid(16);
-                    let max_bz = (rz8 * 128 + 127 + off_z).div_euclid(16);
-                    for bz in min_bz..=max_bz {
-                        for bx in min_bx..=max_bx {
-                            let cp_b = ChunkPos::new(bx, bz);
-                            if wb.chunk_exists(dim, cp_b) {
-                                b_tile_chunks.push(cp_b);
-                            }
-                        }
-                    }
-                }
-
-                self.lod_regions_inflight.insert((dim, key));
-                dispatched += 1;
-
-                let format_arc = world.format.clone();
-                let reg_arc = self.registry.clone();
-                let cache_arc = self.mesh_chunk_cache.clone();
-                let palette_arc = self.lod_colors.clone();
-                let tx = self.mesh_tx.clone();
-                let task_gen = self.world_gen;
-                let active_gen = self.active_world_gen.clone();
-                let cmp_lod = compare_ctx.clone();
-                let off_y = cmp_cfg_live.block_offset[1];
-                let tile_min_y = compare_wb_ref.map_or(min_y, |wb| min_y.min(wb.min_y - off_y));
-                let tile_max_y = compare_wb_ref.map_or(max_y, |wb| max_y.max(wb.max_y - off_y));
-
-                let load_compare_chunk =
-                    |dim: DimensionId,
-                     cp: ChunkPos,
-                     override_c: Option<Arc<Chunk>>,
-                     cache: &crate::tools::compare::CompareChunkCache,
-                     fmt: &Arc<dyn mcedit_core::WorldFormat>,
-                     reg: &Arc<RwLock<BlockRegistry>>|
-                     -> Option<Arc<Chunk>> {
-                        override_c
-                            .or_else(|| cache.read().get(&(dim, cp)).cloned())
-                            .or_else(|| {
-                                fmt.load_chunk_with_registry(dim, cp, reg)
-                                    .ok()
-                                    .flatten()
-                                    .map(Arc::new)
-                            })
-                    };
-
-                if is_2d {
-                    rayon::spawn(move || {
-                        if active_gen.load(Ordering::Relaxed) != task_gen {
-                            return;
-                        }
-                        if let Some((fmt_b, cache_b, cmp_cfg)) = cmp_lod {
-                            let covered_chunks: Vec<ChunkPos> =
-                                tile_chunks.iter().map(|(cp, _, _, _)| *cp).collect();
-                            let surfs_a: Vec<LodChunkSurface> = tile_chunks
-                                .into_par_iter()
-                                .filter_map(|(cp, override_c, in_a, _)| {
-                                    if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
-                                        return None;
-                                    }
-                                    load_compare_chunk(
-                                        dim,
-                                        cp,
-                                        override_c,
-                                        &cache_arc,
-                                        &format_arc,
-                                        &reg_arc,
-                                    )
-                                    .map(|c| LodChunkSurface::from_chunk(&c, &reg_arc.read()))
-                                })
-                                .collect();
-                            let surfs_b: Vec<LodChunkSurface> = b_tile_chunks
-                                .into_par_iter()
-                                .filter_map(|cp_b| {
-                                    if active_gen.load(Ordering::Relaxed) != task_gen {
-                                        return None;
-                                    }
-                                    load_compare_chunk(dim, cp_b, None, &cache_b, &fmt_b, &reg_arc)
-                                        .map(|c| LodChunkSurface::from_chunk(&c, &reg_arc.read()))
-                                })
-                                .collect();
-                            if active_gen.load(Ordering::Relaxed) != task_gen {
-                                return;
-                            }
-                            let reg = reg_arc.read();
-                            let mesh = mesh_lod_overhead_tile_compare(
-                                rx8,
-                                rz8,
-                                &surfs_a,
-                                &surfs_b,
-                                step as usize,
-                                &palette_arc,
-                                tile_min_y,
-                                tile_max_y,
-                                &reg,
-                                cmp_cfg,
-                            );
-                            let _ = tx.send(MeshTaskResult::LodRegion {
-                                world_gen: task_gen,
-                                dim,
-                                key,
-                                mesh,
-                                occupancy: None,
-                                covered_chunks,
-                            });
-                            return;
-                        }
-                        let surfaces: Vec<LodChunkSurface> = tile_chunks
-                            .into_par_iter()
-                            .filter_map(|(cp, override_c, in_a, _)| {
-                                if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
-                                    return None;
-                                }
-                                let cached = override_c
-                                    .or_else(|| cache_arc.read().get(&(dim, cp)).cloned());
-                                let reg = reg_arc.read();
-                                if let Some(c) = cached {
-                                    Some(LodChunkSurface::from_chunk(&c, &reg))
-                                } else {
-                                    format_arc
-                                        .load_chunk_lod_surface(dim, cp, &reg)
-                                        .ok()
-                                        .flatten()
-                                }
-                            })
-                            .collect();
-                        if active_gen.load(Ordering::Relaxed) != task_gen {
-                            return;
-                        }
-                        let covered_chunks: Vec<ChunkPos> = surfaces.iter().map(|s| s.pos).collect();
-                        let mesh = mesh_lod_overhead_tile(
-                            rx8,
-                            rz8,
-                            &surfaces,
-                            step as usize,
-                            &palette_arc,
-                            min_y,
-                            max_y,
-                        );
-                        let _ = tx.send(MeshTaskResult::LodRegion {
-                            world_gen: task_gen,
-                            dim,
-                            key,
-                            mesh,
-                            occupancy: None,
-                            covered_chunks,
-                        });
-                    });
-                } else {
-                    rayon::spawn(move || {
-                        if active_gen.load(Ordering::Relaxed) != task_gen {
-                            return;
-                        }
-                        if let Some((fmt_b, cache_b, cmp_cfg)) = cmp_lod {
-                            let covered_chunks: Vec<ChunkPos> =
-                                tile_chunks.iter().map(|(cp, _, _, _)| *cp).collect();
-                            let voxels_a: Vec<LodChunkVoxels> = tile_chunks
-                                .into_par_iter()
-                                .filter_map(|(cp, override_c, in_a, _)| {
-                                    if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
-                                        return None;
-                                    }
-                                    load_compare_chunk(
-                                        dim,
-                                        cp,
-                                        override_c,
-                                        &cache_arc,
-                                        &format_arc,
-                                        &reg_arc,
-                                    )
-                                    .map(|c| {
-                                        LodChunkVoxels::from_chunk_exact(&c, step, &reg_arc.read())
-                                    })
-                                })
-                                .collect();
-                            let voxels_b: Vec<LodChunkVoxels> = b_tile_chunks
-                                .into_par_iter()
-                                .filter_map(|cp_b| {
-                                    if active_gen.load(Ordering::Relaxed) != task_gen {
-                                        return None;
-                                    }
-                                    load_compare_chunk(dim, cp_b, None, &cache_b, &fmt_b, &reg_arc)
-                                        .map(|c| {
-                                            LodChunkVoxels::from_chunk_exact(
-                                                &c,
-                                                step,
-                                                &reg_arc.read(),
-                                            )
-                                        })
-                                })
-                                .collect();
-                            if active_gen.load(Ordering::Relaxed) != task_gen {
-                                return;
-                            }
-                            let reg = reg_arc.read();
-                            let (mesh, occ) = mesh_lod_voxel_tile_compare(
-                                rx8,
-                                rz8,
-                                &voxels_a,
-                                &voxels_b,
-                                step,
-                                &palette_arc,
-                                tile_min_y,
-                                &reg,
-                                cmp_cfg,
-                            );
-                            let _ = tx.send(MeshTaskResult::LodRegion {
-                                world_gen: task_gen,
-                                dim,
-                                key,
-                                mesh,
-                                occupancy: Some(Arc::new(occ)),
-                                covered_chunks,
-                            });
-                            return;
-                        }
-                        let voxels: Vec<LodChunkVoxels> = tile_chunks
-                            .into_par_iter()
-                            .filter_map(|(cp, override_c, in_a, _)| {
-                                if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
-                                    return None;
-                                }
-                                let cached = override_c
-                                    .or_else(|| cache_arc.read().get(&(dim, cp)).cloned());
-                                let reg = reg_arc.read();
-                                if let Some(c) = cached {
-                                    Some(LodChunkVoxels::from_chunk(&c, step, &reg))
-                                } else {
-                                    format_arc
-                                        .load_chunk_lod_voxels(dim, cp, step, &reg)
-                                        .ok()
-                                        .flatten()
-                                }
-                            })
-                            .collect();
-                        if active_gen.load(Ordering::Relaxed) != task_gen {
-                            return;
-                        }
-                        let covered_chunks: Vec<ChunkPos> = voxels.iter().map(|v| v.pos).collect();
-                        let (mesh, occ) =
-                            mesh_lod_voxel_tile(rx8, rz8, &voxels, step, &palette_arc, min_y);
-                        let _ = tx.send(MeshTaskResult::LodRegion {
-                            world_gen: task_gen,
-                            dim,
-                            key,
-                            mesh,
-                            occupancy: Some(Arc::new(occ)),
-                            covered_chunks,
-                        });
-                    });
-                }
-            }
-            if dispatched >= total_candidates {
-                self.lod_schedule_dirty = false;
-            }
-        }
-
-        // Flush any dirty 4x4 LOD 0 GPU batches modified this frame and sync any VRAM evictions
-        renderer.flush_dirty_batches(device);
-        self.sync_renderer_evictions(dim, renderer);
-
-        // 6. Rebuild static world-wide 4-state chunk grid at Y=0 when dirty.
-        //    Throttle to 1s during active streaming so massive VD=512 grid scans don't hitch frame pacing,
-        //    and rebuild promptly (90ms) once streaming settles.
-        let streaming = !self.lod0_inflight.is_empty() || !self.lod_regions_inflight.is_empty();
-        let grid_due = self.chunk_grid_dirty
-            && ((!streaming && self.last_grid_rebuild.elapsed() >= Duration::from_millis(90))
-                || self.last_grid_rebuild.elapsed() >= Duration::from_millis(1000));
-        if grid_due {
-            self.rebuild_static_chunk_grid(device, renderer);
-            self.last_streaming_status =
-                Some(("Rebuilding chunk grid...".to_string(), Instant::now()));
-        } else if uploaded_any || streaming {
-            let lod0_active = self.lod0_inflight.len() + self.lod0_priority_queue.len();
-            let lod_active = self.lod_regions_inflight.len();
-            let msg = if lod0_active > 0 && lod_active > 0 {
-                format!("Processing terrain ({lod0_active} chunks, {lod_active} LOD tiles)...")
-            } else if lod0_active > 0 {
-                format!("Processing 3D chunks ({lod0_active} in flight)...")
-            } else if lod_active > 0 {
-                format!("Processing LOD terrain ({lod_active} tiles)...")
-            } else {
-                "Processing terrain...".to_string()
-            };
-            self.last_streaming_status = Some((msg, Instant::now()));
-        }
-
-        // 7. Update 3D Clone/Brush Preview Mesh if dirty, or translate brush preview origin in O(1)
+        // Update 3D Clone/Brush Preview Mesh if dirty, or translate brush preview origin in O(1)
         if self.preview_dirty {
             self.preview_dirty = false;
             self.rebuild_preview_mesh(device, renderer);
-        } else if self.active_tool == ToolId::Brush
-            && let Some(center) = self.brush_target_pos()
-        {
+        } else if self.active_tool == ToolId::Brush {
+            let center = self.brush_target_pos();
             renderer.preview_origin = (center + self.brush.preview_offset).as_vec3();
         }
-    }
-
-    fn rebuild_static_chunk_grid(&mut self, device: &wgpu::Device, renderer: &mut WorldRenderer) {
-        self.chunk_grid_dirty = false;
-        self.last_grid_rebuild = Instant::now();
-
-        if !self.config.show_floor_grid {
-            renderer.set_chunk_grid(device, None);
-            return;
-        }
-        let Some(world) = &self.world else {
-            renderer.set_chunk_grid(device, None);
-            return;
-        };
-
-        let vd = self.config.view_distance.clamp(2, 1024);
-        let min_cx = self.grid_center_cp.cx() - vd;
-        let max_cx = self.grid_center_cp.cx() + vd;
-        let min_cz = self.grid_center_cp.cz() - vd;
-        let max_cz = self.grid_center_cp.cz() + vd;
-
-        let dim = world.active_dim;
-        let mut region_set: AHashSet<(i32, i32)> = world
-            .known_regions
-            .get(&dim)
-            .cloned()
-            .unwrap_or_default();
-        for cp in world.list_chunks(dim) {
-            region_set.insert(cp.region_pos());
-        }
-        let compare_wb = if self.compare.is_active() {
-            self.compare.world_b.as_ref()
-        } else {
-            None
-        };
-        let cmp_cfg = self.compare.config;
-        if let Some(wb) = compare_wb
-            && let Some(b_chunks) = wb.known_chunks.get(&dim)
-        {
-            for &cp_b in b_chunks {
-                let (min_ax, max_ax, min_az, max_az) = cmp_cfg.world_a_chunk_bounds_for_b(cp_b);
-                for az in min_az..=max_az {
-                    for ax in min_ax..=max_ax {
-                        region_set.insert(ChunkPos::new(ax, az).region_pos());
-                    }
-                }
-            }
-        }
-        let mut regions: Vec<(i32, i32)> = region_set.into_iter().collect();
-        regions.sort_unstable();
-
-        // Position the grid 4.0 blocks below the bottom of the map so the map clearly floats above the grid
-        let grid_y = world.min_y() as f32 - 4.0;
-        let grid = OverlayMeshBuilder::build_universal_chunk_grid(
-            min_cx,
-            max_cx,
-            min_cz,
-            max_cz,
-            grid_y,
-            &regions,
-            |cp| {
-                world.chunk_exists(dim, cp)
-                    || compare_wb.is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg))
-            },
-            |cp| self.loaded_chunks_for_grid.contains(&(dim, cp)),
-        );
-        renderer.set_chunk_grid(device, Some(&grid));
     }
 
     pub fn rebuild_preview_mesh(&mut self, device: &wgpu::Device, renderer: &mut WorldRenderer) {
@@ -2741,17 +1354,11 @@ impl EditorState {
                 }
             }
             ToolId::Brush => {
-                if let Some(center) = self.brush_target_pos()
-                    && let Some((vol, off)) =
-                        self.brush.build_preview_volume(&self.plugins, &reg)
-                {
+                let center = self.brush_target_pos();
+                if let Some((vol, off)) = self.brush.build_preview_volume(&self.plugins, &reg) {
                     self.brush.preview_offset = off;
                     let mesh = mesh_volume_preview(&vol, &reg, 160);
-                    renderer.set_preview_mesh(
-                        device,
-                        (center + off).as_vec3(),
-                        Some(&mesh),
-                    );
+                    renderer.set_preview_mesh(device, (center + off).as_vec3(), Some(&mesh));
                     return;
                 }
             }
@@ -2760,18 +1367,16 @@ impl EditorState {
         renderer.set_preview_mesh(device, Vec3::ZERO, None);
     }
 
-    pub fn brush_target_pos(&self) -> Option<IVec3> {
+    pub fn brush_target_pos(&self) -> IVec3 {
         if let Some(hit) = self.hover_hit {
-            let mode_id = self.brush.selected_mode_id(&self.plugins);
-            let surface = matches!(mode_id, "fill" | "varied_fill" | "paste");
-            Some(if surface {
+            if self.brush.is_surface_mode(&self.plugins) {
                 hit.adjacent_pos
             } else {
                 hit.block_pos
-            })
+            }
         } else {
             let dir = self.camera.forward_vec();
-            Some((self.camera.pos + dir * self.tool_reach).floor().as_ivec3())
+            (self.camera.pos + dir * self.tool_reach).floor().as_ivec3()
         }
     }
 
@@ -2852,11 +1457,7 @@ impl EditorState {
             }
         } else if let Some(ca) = self.selection.corner_a {
             // Two-click mode: highlight corner 1 + live preview box to current cursor target
-            overlays.push_filled_box(
-                ca.as_vec3(),
-                (ca + IVec3::ONE).as_vec3(),
-                acc(0.35),
-            );
+            overlays.push_filled_box(ca.as_vec3(), (ca + IVec3::ONE).as_vec3(), acc(0.35));
             overlays.push_wire_box(
                 ca.as_vec3(),
                 (ca + IVec3::ONE).as_vec3(),
@@ -2867,11 +1468,7 @@ impl EditorState {
             {
                 let target = self.selection_target_pos(ro, rd);
                 let preview = BoundingBox::from_corners_inclusive(ca, target);
-                overlays.push_filled_box(
-                    preview.min.as_vec3(),
-                    preview.max.as_vec3(),
-                    acc(0.12),
-                );
+                overlays.push_filled_box(preview.min.as_vec3(), preview.max.as_vec3(), acc(0.12));
                 overlays.push_wire_box(
                     preview.min.as_vec3(),
                     preview.max.as_vec3(),
@@ -2884,14 +1481,7 @@ impl EditorState {
         if !hovering_selection_face {
             if let Some(hit) = self.hover_hit {
                 let p = match self.active_tool {
-                    ToolId::Brush
-                        if matches!(
-                            self.brush.selected_mode_id(&self.plugins),
-                            "fill" | "varied_fill" | "paste"
-                        ) =>
-                    {
-                        hit.adjacent_pos
-                    }
+                    ToolId::Brush if self.brush.is_surface_mode(&self.plugins) => hit.adjacent_pos,
                     _ => hit.block_pos,
                 };
                 let mn = p.as_vec3();
@@ -2920,16 +1510,13 @@ impl EditorState {
             let dim = world.active_dim;
             let min_y = world.min_y() as f32;
             let max_y = world.max_y() as f32;
+            let cam_cp = self.camera_chunk_pos();
 
             for &cp in &self.selected_chunks {
                 overlays.push_chunk_marker(cp, min_y, max_y, acc(0.20));
             }
 
             if self.config.show_chunk_borders {
-                let cam_cp = ChunkPos::new(
-                    (self.camera.pos.x / 16.0).floor() as i32,
-                    (self.camera.pos.z / 16.0).floor() as i32,
-                );
                 for dz in -4..=4 {
                     for dx in -4..=4 {
                         let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
@@ -2961,10 +1548,6 @@ impl EditorState {
             }
 
             if self.config.show_entities || self.config.show_block_entities {
-                let cam_cp = ChunkPos::new(
-                    (self.camera.pos.x / 16.0).floor() as i32,
-                    (self.camera.pos.z / 16.0).floor() as i32,
-                );
                 for dz in -4..=4 {
                     for dx in -4..=4 {
                         let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
@@ -2985,26 +1568,13 @@ impl EditorState {
                             }
                             if self.config.show_entities {
                                 for ent in self.chunk_entities_for_display(dim, cp, chunk) {
-                                    if let Some(pos_list) = ent.get_list("Pos")
-                                        && pos_list.len() == 3
-                                    {
-                                        let coords: Vec<f32> = pos_list
-                                            .items()
-                                            .iter()
-                                            .filter_map(|t| match t {
-                                                mcedit_nbt::NbtTag::Double(v) => Some(*v as f32),
-                                                mcedit_nbt::NbtTag::Float(v) => Some(*v),
-                                                _ => None,
-                                            })
-                                            .collect();
-                                        if coords.len() == 3 {
-                                            let c = Vec3::new(coords[0], coords[1], coords[2]);
-                                            overlays.push_wire_box(
-                                                c - Vec3::new(0.3, 0.0, 0.3),
-                                                c + Vec3::new(0.3, 0.8, 0.3),
-                                                [1.0, 0.25, 0.25, 0.8],
-                                            );
-                                        }
+                                    if let Some([ex, ey, ez]) = read_nbt_pos3(ent) {
+                                        let c = Vec3::new(ex as f32, ey as f32, ez as f32);
+                                        overlays.push_wire_box(
+                                            c - Vec3::new(0.3, 0.0, 0.3),
+                                            c + Vec3::new(0.3, 0.8, 0.3),
+                                            [1.0, 0.25, 0.25, 0.8],
+                                        );
                                     }
                                 }
                             }
@@ -3016,24 +1586,31 @@ impl EditorState {
     }
 
     /// Lazily loads 1.17+ separate `entities/r.<x>.<z>.mca` entities for loaded chunks
-    /// within +/- 4 chunks of the camera so both entity wireframes and entity icons/names work on modern worlds.
+    /// within +/- 4 chunks of the camera, budgeted to at most 8 disk loads per frame so
+    /// fast camera flight never stalls UI rendering.
     pub fn ensure_nearby_separate_entities(&mut self) {
         if (!self.config.show_entities && !self.config.show_entity_labels) || self.jobs.is_busy() {
             return;
         }
+        let cam_cp = self.camera_chunk_pos();
         let Some(world) = &self.world else {
             return;
         };
         let dim = world.active_dim;
-        let cam_cp = ChunkPos::new(
-            (self.camera.pos.x / 16.0).floor() as i32,
-            (self.camera.pos.z / 16.0).floor() as i32,
-        );
         if self.separate_entities_cache.len() > 2048 {
-            self.separate_entities_cache.clear();
+            self.separate_entities_cache.retain(|&(d, cp), _| {
+                d == dim
+                    && (cp.cx() - cam_cp.cx()).abs() <= 12
+                    && (cp.cz() - cam_cp.cz()).abs() <= 12
+            });
         }
+        const MAX_LOADS_PER_FRAME: usize = 8;
+        let mut loaded_this_frame = 0usize;
         for dz in -4..=4 {
             for dx in -4..=4 {
+                if loaded_this_frame >= MAX_LOADS_PER_FRAME {
+                    return;
+                }
                 let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
                 if self.separate_entities_cache.contains_key(&(dim, cp)) {
                     continue;
@@ -3049,6 +1626,7 @@ impl EditorState {
                     .load_chunk_entities(dim, cp)
                     .unwrap_or_default();
                 self.separate_entities_cache.insert((dim, cp), loaded);
+                loaded_this_frame += 1;
             }
         }
     }
@@ -3077,6 +1655,19 @@ impl EditorState {
             Some(DimensionId::End) => [0.08, 0.09, 0.11, 1.0],
             _ => [0.48, 0.68, 0.95, 1.0],
         }
+    }
+}
+
+/// Relights all dirty chunks marked `needs_lighting` across every dimension of `world`.
+pub fn relight_dirty_chunks(world: &mut World) {
+    let mut by_dim: AHashMap<DimensionId, Vec<ChunkPos>> = AHashMap::new();
+    for (&(dim, pos), oc) in &world.dirty_chunks {
+        if oc.as_ref().is_some_and(|c| c.needs_lighting) {
+            by_dim.entry(dim).or_default().push(pos);
+        }
+    }
+    for (dim, chunks) in by_dim {
+        LightingEngine::relight_chunks(world, dim, &chunks);
     }
 }
 

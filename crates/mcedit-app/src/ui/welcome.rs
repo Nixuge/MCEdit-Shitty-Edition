@@ -45,18 +45,28 @@ struct MtimeCache {
     mtimes: Arc<HashMap<PathBuf, SystemTime>>,
 }
 
+#[derive(Clone)]
+struct SortedBrowserCache {
+    dir: PathBuf,
+    entries_len: usize,
+    sort_mode: BrowserSort,
+    sorted_indices: Arc<[usize]>,
+    folder_worlds: Arc<Vec<PathBuf>>,
+}
+
 pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer) {
     if editor.world.is_some() || editor.jobs.is_busy() {
         return;
     }
-    let mut invalidate_mtimes = false;
+    let mut invalidate_cache = false;
     if editor.browser_dirty {
         editor.refresh_browser_entries();
-        invalidate_mtimes = true;
+        invalidate_cache = true;
     }
 
     let sort_id = egui::Id::unique("welcome_browser_sort_mode");
     let mtime_cache_id = egui::Id::unique("welcome_browser_mtime_cache");
+    let sorted_cache_id = egui::Id::unique("welcome_browser_sorted_cache");
     let mut sort_mode = ui
         .ctx()
         .data(|d| d.get_temp::<BrowserSort>(sort_id))
@@ -116,7 +126,7 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
 
             ui.allocate_ui(egui::vec2(container_w, avail_h), |ui| {
                 let col_w = ((container_w - 20.0) * 0.5).max(200.0);
-                let has_current_world = editor.browser_dir.join("level.dat").is_file();
+                let has_current_world = editor.browser_dir_is_world;
                 let browser_header_h = if has_current_world { 114.0 } else { 86.0 };
                 let browser_list_h = (avail_h - browser_header_h).max(160.0);
                 let recent_list_h = (avail_h - 36.0).max(160.0);
@@ -134,19 +144,19 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
                         {
                             editor.set_browser_dir(parent);
                         }
-                        if let Some(saves) = AppConfig::minecraft_saves_dir()
+                        if let Some(saves) = AppConfig::cached_minecraft_saves_dir()
                             && ui.button("MC Saves").clicked()
                         {
-                            editor.set_browser_dir(saves);
+                            editor.set_browser_dir(saves.to_path_buf());
                         }
-                        if let Some(base) = directories::BaseDirs::new()
+                        if let Some(home) = AppConfig::cached_home_dir()
                             && ui.button("Home").clicked()
                         {
-                            editor.set_browser_dir(base.home_dir().to_path_buf());
+                            editor.set_browser_dir(home.to_path_buf());
                         }
                         if ui.button("Refresh").clicked() {
                             editor.browser_dirty = true;
-                            invalidate_mtimes = true;
+                            invalidate_cache = true;
                         }
                         egui::ComboBox::from_id_salt("welcome_browser_sort")
                             .width(105.0)
@@ -189,108 +199,155 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
                         cols[0].add_space(4.0);
                     }
 
-                    let mut entries = editor.browser_entries.clone();
-                    let mtimes = if matches!(
-                        sort_mode,
-                        BrowserSort::ModifiedNewest | BrowserSort::ModifiedOldest
-                    ) {
-                        let cached = cols[0]
-                            .ctx()
-                            .data(|d| d.get_temp::<MtimeCache>(mtime_cache_id));
-                        let valid = !invalidate_mtimes
-                            && cached.as_ref().is_some_and(|c| {
-                                c.dir == editor.browser_dir && c.entries_len == entries.len()
-                            });
-                        if valid {
-                            cached.map(|c| c.mtimes)
-                        } else {
-                            let map: HashMap<PathBuf, SystemTime> = entries
-                                .iter()
-                                .filter_map(|e| {
-                                    let mtime = if e.is_world {
-                                        std::fs::metadata(e.path.join("level.dat"))
-                                            .and_then(|m| m.modified())
-                                            .or_else(|_| {
+                    let entries_len = editor.browser_entries.len();
+                    let cached_sorted = cols[0]
+                        .ctx()
+                        .data(|d| d.get_temp::<SortedBrowserCache>(sorted_cache_id));
+                    let sorted_cache = match cached_sorted {
+                        Some(c)
+                            if !invalidate_cache
+                                && c.dir == editor.browser_dir
+                                && c.entries_len == entries_len
+                                && c.sort_mode == sort_mode =>
+                        {
+                            c
+                        }
+                        _ => {
+                            let mtimes = if matches!(
+                                sort_mode,
+                                BrowserSort::ModifiedNewest | BrowserSort::ModifiedOldest
+                            ) {
+                                let cached = cols[0]
+                                    .ctx()
+                                    .data(|d| d.get_temp::<MtimeCache>(mtime_cache_id));
+                                let valid = !invalidate_cache
+                                    && cached.as_ref().is_some_and(|c| {
+                                        c.dir == editor.browser_dir && c.entries_len == entries_len
+                                    });
+                                if valid {
+                                    cached.map(|c| c.mtimes)
+                                } else {
+                                    let map: HashMap<PathBuf, SystemTime> = editor
+                                        .browser_entries
+                                        .iter()
+                                        .filter_map(|e| {
+                                            let mtime = if e.is_world {
+                                                std::fs::metadata(e.path.join("level.dat"))
+                                                    .and_then(|m| m.modified())
+                                                    .or_else(|_| {
+                                                        std::fs::metadata(&e.path)
+                                                            .and_then(|m| m.modified())
+                                                    })
+                                                    .ok()
+                                            } else {
                                                 std::fs::metadata(&e.path)
                                                     .and_then(|m| m.modified())
-                                            })
-                                            .ok()
-                                    } else {
-                                        std::fs::metadata(&e.path)
-                                            .and_then(|m| m.modified())
-                                            .ok()
-                                    };
-                                    mtime.map(|t| (e.path.clone(), t))
+                                                    .ok()
+                                            };
+                                            mtime.map(|t| (e.path.clone(), t))
+                                        })
+                                        .collect();
+                                    let mtimes = Arc::new(map);
+                                    cols[0].ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            mtime_cache_id,
+                                            MtimeCache {
+                                                dir: editor.browser_dir.clone(),
+                                                entries_len,
+                                                mtimes: Arc::clone(&mtimes),
+                                            },
+                                        );
+                                    });
+                                    Some(mtimes)
+                                }
+                            } else {
+                                None
+                            };
+
+                            let mut indices: Vec<usize> = (0..entries_len).collect();
+                            let lower_names: Vec<String> = editor
+                                .browser_entries
+                                .iter()
+                                .map(|e| e.name.to_ascii_lowercase())
+                                .collect();
+                            let cmp_name = |ia: usize, ib: usize| {
+                                lower_names[ia].cmp(&lower_names[ib]).then_with(|| {
+                                    editor.browser_entries[ia]
+                                        .name
+                                        .cmp(&editor.browser_entries[ib].name)
+                                })
+                            };
+
+                            indices.sort_by(|&ia, &ib| {
+                                let a = &editor.browser_entries[ia];
+                                let b = &editor.browser_entries[ib];
+                                match sort_mode {
+                                    BrowserSort::WorldsFirst => b
+                                        .is_world
+                                        .cmp(&a.is_world)
+                                        .then_with(|| cmp_name(ia, ib)),
+                                    BrowserSort::NameAsc => cmp_name(ia, ib),
+                                    BrowserSort::NameDesc => cmp_name(ib, ia),
+                                    BrowserSort::ModifiedNewest => {
+                                        let ta = mtimes.as_deref().and_then(|m| m.get(&a.path));
+                                        let tb = mtimes.as_deref().and_then(|m| m.get(&b.path));
+                                        tb.cmp(&ta).then_with(|| cmp_name(ia, ib))
+                                    }
+                                    BrowserSort::ModifiedOldest => {
+                                        let ta = mtimes.as_deref().and_then(|m| m.get(&a.path));
+                                        let tb = mtimes.as_deref().and_then(|m| m.get(&b.path));
+                                        match (ta, tb) {
+                                            (Some(ta), Some(tb)) => ta.cmp(tb),
+                                            (Some(_), None) => Ordering::Less,
+                                            (None, Some(_)) => Ordering::Greater,
+                                            (None, None) => Ordering::Equal,
+                                        }
+                                        .then_with(|| cmp_name(ia, ib))
+                                    }
+                                }
+                            });
+
+                            let folder_worlds: Vec<PathBuf> = indices
+                                .iter()
+                                .filter_map(|&i| {
+                                    let e = &editor.browser_entries[i];
+                                    e.is_world.then(|| e.path.clone())
                                 })
                                 .collect();
-                            let mtimes = Arc::new(map);
-                            cols[0].ctx().data_mut(|d| {
-                                d.insert_temp(
-                                    mtime_cache_id,
-                                    MtimeCache {
-                                        dir: editor.browser_dir.clone(),
-                                        entries_len: entries.len(),
-                                        mtimes: Arc::clone(&mtimes),
-                                    },
-                                );
-                            });
-                            Some(mtimes)
+                            let fresh = SortedBrowserCache {
+                                dir: editor.browser_dir.clone(),
+                                entries_len,
+                                sort_mode,
+                                sorted_indices: Arc::from(indices),
+                                folder_worlds: Arc::new(folder_worlds),
+                            };
+                            cols[0]
+                                .ctx()
+                                .data_mut(|d| d.insert_temp(sorted_cache_id, fresh.clone()));
+                            fresh
                         }
-                    } else {
-                        None
                     };
 
-                    let cmp_name = |a: &str, b: &str| {
-                        a.to_ascii_lowercase()
-                            .cmp(&b.to_ascii_lowercase())
-                            .then_with(|| a.cmp(b))
-                    };
-
-                    entries.sort_by(|a, b| match sort_mode {
-                        BrowserSort::WorldsFirst => b
-                            .is_world
-                            .cmp(&a.is_world)
-                            .then_with(|| cmp_name(&a.name, &b.name)),
-                        BrowserSort::NameAsc => cmp_name(&a.name, &b.name),
-                        BrowserSort::NameDesc => cmp_name(&b.name, &a.name),
-                        BrowserSort::ModifiedNewest => {
-                            let ta = mtimes.as_deref().and_then(|m| m.get(&a.path));
-                            let tb = mtimes.as_deref().and_then(|m| m.get(&b.path));
-                            tb.cmp(&ta).then_with(|| cmp_name(&a.name, &b.name))
-                        }
-                        BrowserSort::ModifiedOldest => {
-                            let ta = mtimes.as_deref().and_then(|m| m.get(&a.path));
-                            let tb = mtimes.as_deref().and_then(|m| m.get(&b.path));
-                            match (ta, tb) {
-                                (Some(ta), Some(tb)) => ta.cmp(tb),
-                                (Some(_), None) => Ordering::Less,
-                                (None, Some(_)) => Ordering::Greater,
-                                (None, None) => Ordering::Equal,
-                            }
-                            .then_with(|| cmp_name(&a.name, &b.name))
-                        }
-                    });
-
-                    let folder_worlds: Vec<PathBuf> = entries
-                        .iter()
-                        .filter(|e| e.is_world)
-                        .map(|e| e.path.clone())
-                        .collect();
-                    let browser_dir = editor.browser_dir.clone();
+                    enum BrowserAction {
+                        OpenWorld(usize),
+                        OpenDir(PathBuf),
+                    }
+                    let mut action: Option<BrowserAction> = None;
 
                     egui::ScrollArea::vertical()
                         .id_salt("welcome_folder_browser")
                         .max_height(browser_list_h)
                         .auto_shrink([false, false])
                         .show(&mut cols[0], |ui| {
-                            if entries.is_empty() {
+                            if sorted_cache.sorted_indices.is_empty() {
                                 ui.label(
                                     egui::RichText::new("(Empty folder)")
                                         .color(egui::Color32::GRAY),
                                 );
                             }
                             let mut world_idx = 0usize;
-                            for entry in entries {
+                            for &entry_idx in sorted_cache.sorted_indices.iter() {
+                                let entry = &editor.browser_entries[entry_idx];
                                 ui.horizontal(|ui| {
                                     if entry.is_world {
                                         let idx = world_idx;
@@ -305,51 +362,66 @@ pub fn draw(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRenderer)
                                             )
                                             .clicked()
                                         {
-                                            editor.open_world_from_folder(
-                                                &browser_dir,
-                                                folder_worlds.clone(),
-                                                idx,
-                                                renderer,
-                                            );
+                                            action = Some(BrowserAction::OpenWorld(idx));
                                         }
                                         if ui
                                             .small_button("->")
                                             .on_hover_text("Open subfolder")
                                             .clicked()
                                         {
-                                            editor.set_browser_dir(entry.path);
+                                            action = Some(BrowserAction::OpenDir(entry.path.clone()));
                                         }
                                     } else if ui.button(format!("[Dir] {}", entry.name)).clicked()
                                     {
-                                        editor.set_browser_dir(entry.path);
+                                        action = Some(BrowserAction::OpenDir(entry.path.clone()));
                                     }
                                 });
                             }
                         });
 
+                    if let Some(act) = action {
+                        match act {
+                            BrowserAction::OpenWorld(idx) => {
+                                let browser_dir = editor.browser_dir.clone();
+                                editor.open_world_from_folder(
+                                    &browser_dir,
+                                    (*sorted_cache.folder_worlds).clone(),
+                                    idx,
+                                    renderer,
+                                );
+                            }
+                            BrowserAction::OpenDir(path) => {
+                                editor.set_browser_dir(path);
+                            }
+                        }
+                    }
+
                     // Right column: Recent Worlds
                     cols[1].set_max_width(col_w);
                     cols[1].heading("Recent Worlds");
                     cols[1].add_space(6.0);
-                    let recents = editor.config.recent_worlds.clone();
+                    let mut open_recent: Option<PathBuf> = None;
                     egui::ScrollArea::vertical()
                         .id_salt("welcome_recent_worlds")
                         .max_height(recent_list_h)
                         .auto_shrink([false, false])
                         .show(&mut cols[1], |ui| {
-                            if recents.is_empty() {
+                            if editor.config.recent_worlds.is_empty() {
                                 ui.label(
                                     egui::RichText::new("No recent worlds yet.")
                                         .color(egui::Color32::GRAY),
                                 );
                             } else {
-                                for path in recents {
+                                for path in &editor.config.recent_worlds {
                                     if ui.button(path.display().to_string()).clicked() {
-                                        editor.open_world(&path, renderer);
+                                        open_recent = Some(path.clone());
                                     }
                                 }
                             }
                         });
+                    if let Some(path) = open_recent {
+                        editor.open_world(&path, renderer);
+                    }
                 });
             });
         });

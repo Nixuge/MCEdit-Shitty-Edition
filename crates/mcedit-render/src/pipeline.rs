@@ -1,707 +1,75 @@
 use crate::atlas::{ATLAS_SIZE, TextureAtlas};
+use crate::backdrop_blur::BackdropBlur;
 use crate::camera::{CameraController, ViewMode};
 use crate::frustum::Frustum;
-use crate::mesher::{MeshBucket, PackedCubeQuad, SectionMeshData, TerrainVertex};
+use crate::gpu_mesh::{
+    DynamicVertexBuffer, GpuBucket, GpuLodRegionMesh, GpuPackedBucket, GpuSectionMesh,
+    Lod0BatchKey, batch_visible_face_mask, create_shared_quad_ibuf, draw_packed_visible_faces,
+};
+use crate::mesher::{MeshBucket, SectionMeshData, TerrainVertex};
 use crate::overlay::{OverlayMeshBuilder, OverlayVertex};
 use ahash::AHashMap;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use mcedit_core::ChunkPos;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Lod0BatchKey {
-    bx4: i32,
-    bz4: i32,
-}
+pub use crate::gpu_mesh::LodRegionKey;
 
-impl Lod0BatchKey {
-    #[inline]
-    fn from_chunk(cp: ChunkPos) -> Self {
-        Self {
-            bx4: cp.cx().div_euclid(4),
-            bz4: cp.cz().div_euclid(4),
-        }
-    }
-}
-
+/// Per-frame header of `CameraUniform` in `terrain.wgsl` (144 bytes).
+/// Followed immediately in the uniform buffer by the 8 KB `lod0_mask` array, which is only
+/// uploaded when dirty or when the camera crosses a chunk boundary.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
-struct CameraUniform {
+struct CameraHeaderUniform {
     view_proj: [[f32; 4]; 4],
-    cam_pos: [f32; 4],
     diff_params: [f32; 4],
     sel_min: [f32; 4],
     sel_max: [f32; 4],
     sel_color: [f32; 4],
     lod0_origin: [i32; 4],
-    lod0_mask: [[[u32; 4]; 16]; 32],
 }
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Pod, Zeroable)]
-struct OverlayUniform {
-    view_proj: [[f32; 4]; 4],
+type Lod0MaskArray = [[[u32; 4]; 16]; 32];
+
+const CAM_HEADER_BYTES: u64 = std::mem::size_of::<CameraHeaderUniform>() as u64;
+const LOD0_MASK_BYTES: u64 = std::mem::size_of::<Lod0MaskArray>() as u64;
+const CAM_UNIFORM_TOTAL_BYTES: u64 = CAM_HEADER_BYTES + LOD0_MASK_BYTES;
+const _: () = assert!(CAM_HEADER_BYTES == 144);
+const _: () = assert!(LOD0_MASK_BYTES == 8192);
+
+struct TerrainPipelineDesc<'a> {
+    fs_entry: &'a str,
+    packed: bool,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+    cull_mode: Option<wgpu::Face>,
+    blend: Option<wgpu::BlendState>,
+    write_mask: wgpu::ColorWrites,
+    bias: wgpu::DepthBiasState,
 }
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Pod, Zeroable)]
-struct BlurUniform {
-    step_uv: [f32; 4],
-}
-
-struct BackdropBlurResources {
-    capture_tex: wgpu::Texture,
-    ping_view: wgpu::TextureView,
-    pong_view: wgpu::TextureView,
-    h_bind_group: wgpu::BindGroup,
-    v_bind_group: wgpu::BindGroup,
-    blit_bind_group: wgpu::BindGroup,
-    quarter_size: (u32, u32),
-}
-
-struct GpuBucket {
-    vbuf: wgpu::Buffer,
-    index_count: u32,
-    quad_count: usize,
-    bytes: usize,
-}
-
-impl GpuBucket {
-    fn from_bucket(device: &wgpu::Device, bucket: &MeshBucket, label: &str) -> Option<Self> {
-        if bucket.is_empty() {
-            return None;
-        }
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(&bucket.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        Some(Self {
-            vbuf,
-            index_count: bucket.index_count(),
-            quad_count: bucket.quad_count(),
-            bytes: bucket.byte_size(),
-        })
-    }
-}
-
-struct GpuPackedBucket {
-    bind_group: wgpu::BindGroup,
-    /// Per-face `(start_index, end_index)` ranges in `shared_quad_ibuf` for directional culling:
-    /// `[East=0, West=1, Up=2, Down=3, South=4, North=5]`.
-    face_ranges: [(u32, u32); 6],
-    quad_count: usize,
-    bytes: usize,
-}
-
-impl GpuPackedBucket {
-    fn from_quads(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        origin_xz: [f32; 2],
-        quads: &[PackedCubeQuad],
-        label: &str,
-    ) -> Option<Self> {
-        Self::from_slices(device, layout, origin_xz, &[quads], label)
-    }
-
-    /// Counting-sorts packed quads directly from up to 16 chunk slices into a single
-    /// GPU storage buffer — avoiding intermediate merged `Vec<PackedCubeQuad>` allocations.
-    fn from_slices(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        origin_xz: [f32; 2],
-        slices: &[&[PackedCubeQuad]],
-        label: &str,
-    ) -> Option<Self> {
-        let mut counts = [0usize; 6];
-        let mut total = 0usize;
-        for &quads in slices {
-            total += quads.len();
-            for q in quads {
-                let f = (q.face() as usize).min(5);
-                counts[f] += 1;
-            }
-        }
-        if total == 0 {
-            return None;
-        }
-        let mut offsets = [0usize; 6];
-        let mut face_ranges = [(0u32, 0u32); 6];
-        let mut cur = 0usize;
-        for f in 0..6 {
-            offsets[f] = cur;
-            face_ranges[f] = ((cur * 6) as u32, ((cur + counts[f]) * 6) as u32);
-            cur += counts[f];
-        }
-
-        // Header: [origin_x: f32, origin_z: f32] (8 bytes) followed by face-grouped PackedCubeQuads
-        let header = PackedCubeQuad {
-            w0: origin_xz[0].to_bits(),
-            w1: origin_xz[1].to_bits(),
-        };
-        let mut raw = vec![header; total + 1];
-        let mut write_pos = offsets;
-        for &quads in slices {
-            for &q in quads {
-                let f = (q.face() as usize).min(5);
-                raw[1 + write_pos[f]] = q;
-                write_pos[f] += 1;
-            }
-        }
-
-        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(&raw),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buf.as_entire_binding(),
-            }],
-        });
-        Some(Self {
-            bind_group,
-            face_ranges,
-            quad_count: total,
-            bytes: std::mem::size_of_val(raw.as_slice()),
-        })
-    }
-}
-
-/// Computes a 6-bit mask of potentially visible face directions for a batch AABB relative to `cam`.
-/// Bit 0=East (+X), 1=West (-X), 2=Up (+Y), 3=Down (-Y), 4=South (+Z), 5=North (-Z).
-#[inline]
-fn batch_visible_face_mask(cam: Vec3, aabb_min: Vec3, aabb_max: Vec3) -> u8 {
-    let mut mask = 0u8;
-    if cam.x >= aabb_min.x {
-        mask |= 1 << 0; // East (+X) faces can be seen
-    }
-    if cam.x <= aabb_max.x {
-        mask |= 1 << 1; // West (-X) faces can be seen
-    }
-    if cam.y >= aabb_min.y {
-        mask |= 1 << 2; // Up (+Y) faces can be seen
-    }
-    if cam.y <= aabb_max.y {
-        mask |= 1 << 3; // Down (-Y) faces can be seen
-    }
-    if cam.z >= aabb_min.z {
-        mask |= 1 << 4; // South (+Z) faces can be seen
-    }
-    if cam.z <= aabb_max.z {
-        mask |= 1 << 5; // North (-Z) faces can be seen
-    }
-    mask
-}
-
-/// Draws only the visible face directions of a `GpuPackedBucket`, coalescing contiguous ranges.
-#[inline]
-fn draw_packed_visible_faces<'a>(
-    pass: &mut wgpu::RenderPass<'a>,
-    b: &'a GpuPackedBucket,
-    face_mask: u8,
-) {
-    let mut bound = false;
-    let mut run_start = 0u32;
-    let mut run_end = 0u32;
-    for f in 0..6 {
-        let (s, e) = b.face_ranges[f];
-        if (face_mask & (1u8 << f)) != 0 && s < e {
-            if run_start == run_end {
-                run_start = s;
-                run_end = e;
-            } else if s == run_end {
-                run_end = e;
-            } else {
-                if !bound {
-                    pass.set_bind_group(1, &b.bind_group, &[]);
-                    bound = true;
-                }
-                pass.draw_indexed(run_start..run_end, 0, 0..1);
-                run_start = s;
-                run_end = e;
-            }
-        }
-    }
-    if run_start < run_end {
-        if !bound {
-            pass.set_bind_group(1, &b.bind_group, &[]);
-        }
-        pass.draw_indexed(run_start..run_end, 0, 0..1);
-    }
-}
-
-fn create_shared_quad_ibuf(device: &wgpu::Device, quad_capacity: usize) -> wgpu::Buffer {
-    let mut indices = Vec::with_capacity(quad_capacity * 6);
-    for q in 0..quad_capacity as u32 {
-        let base = q * 4;
-        indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
-    }
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("shared_quad_ibuf"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    })
-}
-
-fn mesh_y_bounds(data: &SectionMeshData) -> (f32, f32) {
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for bucket in [
-        &data.opaque,
-        &data.alpha_cutout,
-        &data.translucent,
-        &data.diff_red,
-        &data.diff_gray_a,
-        &data.diff_gray_b,
-    ] {
-        for v in &bucket.vertices {
-            if v.pos[1] < min_y {
-                min_y = v.pos[1];
-            }
-            if v.pos[1] > max_y {
-                max_y = v.pos[1];
-            }
-        }
-    }
-    for quads in [
-        &data.packed_opaque,
-        &data.packed_cutout,
-        &data.packed_translucent,
-        &data.packed_diff_red,
-        &data.packed_diff_gray_a,
-        &data.packed_diff_gray_b,
-    ] {
-        for q in quads {
-            let (qy0, qy1) = q.y_bounds();
-            if qy0 < min_y {
-                min_y = qy0;
-            }
-            if qy1 > max_y {
-                max_y = qy1;
-            }
-        }
-    }
-    if min_y.is_finite() && max_y.is_finite() {
-        (min_y, max_y)
-    } else {
-        (0.0, 256.0)
-    }
-}
-
-fn mesh_xyz_bounds(
-    data: &SectionMeshData,
-    origin_x: f32,
-    origin_z: f32,
-    fallback_min: Vec3,
-    fallback_max: Vec3,
-) -> (Vec3, Vec3) {
-    let mut min_v = Vec3::splat(f32::INFINITY);
-    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
-    for bucket in [
-        &data.opaque,
-        &data.alpha_cutout,
-        &data.translucent,
-        &data.diff_red,
-        &data.diff_gray_a,
-        &data.diff_gray_b,
-    ] {
-        for v in &bucket.vertices {
-            let p = Vec3::from_array(v.pos);
-            min_v = min_v.min(p);
-            max_v = max_v.max(p);
-        }
-    }
-    for quads in [
-        &data.packed_opaque,
-        &data.packed_cutout,
-        &data.packed_translucent,
-        &data.packed_diff_red,
-        &data.packed_diff_gray_a,
-        &data.packed_diff_gray_b,
-    ] {
-        for q in quads {
-            let lx = (q.w0 & 0x3F) as f32;
-            let lz = ((q.w0 >> 6) & 0x3F) as f32;
-            let (qy0, qy1) = q.y_bounds();
-            let du = (((q.w0 >> 24) & 0xF) + 1) as f32;
-            let dv = (((q.w0 >> 28) & 0xF) + 1) as f32;
-            let face = q.face();
-            let (sx, sz) = match face {
-                0 | 1 => (1.0, du),
-                2 | 3 => (du, dv),
-                _ => (du, 1.0),
-            };
-            let p0 = Vec3::new(origin_x + lx, qy0, origin_z + lz);
-            let p1 = Vec3::new(origin_x + lx + sx, qy1, origin_z + lz + sz);
-            min_v = min_v.min(p0);
-            max_v = max_v.max(p1);
-        }
-    }
-    if min_v.is_finite() && max_v.is_finite() {
-        (min_v, max_v.max(min_v + Vec3::ONE))
-    } else {
-        (fallback_min, fallback_max)
-    }
-}
-
-struct GpuSectionMesh {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    opaque: Option<GpuBucket>,
-    alpha_cutout: Option<GpuBucket>,
-    translucent: Option<GpuBucket>,
-    packed_opaque: Option<GpuPackedBucket>,
-    packed_cutout: Option<GpuPackedBucket>,
-    packed_translucent: Option<GpuPackedBucket>,
-    packed_diff_red: Option<GpuPackedBucket>,
-    packed_diff_gray_a: Option<GpuPackedBucket>,
-    packed_diff_gray_b: Option<GpuPackedBucket>,
-    diff_red: Option<GpuBucket>,
-    diff_gray_a: Option<GpuBucket>,
-    diff_gray_b: Option<GpuBucket>,
-    total_bytes: usize,
-}
-
-impl GpuSectionMesh {
-    fn from_data(
-        device: &wgpu::Device,
-        packed_layout: &wgpu::BindGroupLayout,
-        key: SectionMeshKey,
-        data: &SectionMeshData,
-    ) -> Self {
-        let bkey = Lod0BatchKey::from_chunk(key.chunk);
-        let origin_xz = [(bkey.bx4 * 64) as f32, (bkey.bz4 * 64) as f32];
-        let (min_y, max_y) = if key.section_y == i32::MIN || key.lod != 0 {
-            mesh_y_bounds(data)
-        } else {
-            ((key.section_y * 16) as f32, ((key.section_y + 1) * 16) as f32)
-        };
-        let aabb_min = Vec3::new(
-            (key.chunk.cx() * 16) as f32,
-            min_y,
-            (key.chunk.cz() * 16) as f32,
-        );
-        let aabb_max = Vec3::new(aabb_min.x + 16.0, max_y.max(min_y + 1.0), aabb_min.z + 16.0);
-        let opaque = GpuBucket::from_bucket(device, &data.opaque, "section_opaque");
-        let alpha_cutout = GpuBucket::from_bucket(device, &data.alpha_cutout, "section_cutout");
-        let translucent = GpuBucket::from_bucket(device, &data.translucent, "section_trans");
-        let packed_opaque = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_opaque,
-            "section_packed_opaque",
-        );
-        let packed_cutout = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_cutout,
-            "section_packed_cutout",
-        );
-        let packed_translucent = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_translucent,
-            "section_packed_trans",
-        );
-        let packed_diff_red = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_diff_red,
-            "section_packed_diff_red",
-        );
-        let packed_diff_gray_a = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_diff_gray_a,
-            "section_packed_diff_gray_a",
-        );
-        let packed_diff_gray_b = GpuPackedBucket::from_quads(
-            device,
-            packed_layout,
-            origin_xz,
-            &data.packed_diff_gray_b,
-            "section_packed_diff_gray_b",
-        );
-        let diff_red = GpuBucket::from_bucket(device, &data.diff_red, "section_diff_red");
-        let diff_gray_a = GpuBucket::from_bucket(device, &data.diff_gray_a, "section_diff_gray_a");
-        let diff_gray_b = GpuBucket::from_bucket(device, &data.diff_gray_b, "section_diff_gray_b");
-        let total_bytes = opaque.as_ref().map_or(0, |b| b.bytes)
-            + alpha_cutout.as_ref().map_or(0, |b| b.bytes)
-            + translucent.as_ref().map_or(0, |b| b.bytes)
-            + packed_opaque.as_ref().map_or(0, |b| b.bytes)
-            + packed_cutout.as_ref().map_or(0, |b| b.bytes)
-            + packed_translucent.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_red.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_gray_a.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_gray_b.as_ref().map_or(0, |b| b.bytes)
-            + diff_red.as_ref().map_or(0, |b| b.bytes)
-            + diff_gray_a.as_ref().map_or(0, |b| b.bytes)
-            + diff_gray_b.as_ref().map_or(0, |b| b.bytes);
-
+impl<'a> TerrainPipelineDesc<'a> {
+    fn standard(fs_entry: &'a str) -> Self {
         Self {
-            aabb_min,
-            aabb_max,
-            opaque,
-            alpha_cutout,
-            translucent,
-            packed_opaque,
-            packed_cutout,
-            packed_translucent,
-            packed_diff_red,
-            packed_diff_gray_a,
-            packed_diff_gray_b,
-            diff_red,
-            diff_gray_a,
-            diff_gray_b,
-            total_bytes,
+            fs_entry,
+            packed: false,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            cull_mode: Some(wgpu::Face::Back),
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+            bias: wgpu::DepthBiasState::default(),
         }
     }
 
-    fn from_batch_sections(
-        device: &wgpu::Device,
-        packed_layout: &wgpu::BindGroupLayout,
-        bkey: Lod0BatchKey,
-        sections: &[&SectionMeshData],
-    ) -> Self {
-        let origin_xz = [(bkey.bx4 * 64) as f32, (bkey.bz4 * 64) as f32];
-        let fb_min = Vec3::new(origin_xz[0], 0.0, origin_xz[1]);
-        let fb_max = fb_min + Vec3::new(64.0, 256.0, 64.0);
-
-        let mut min_v = Vec3::splat(f32::INFINITY);
-        let mut max_v = Vec3::splat(f32::NEG_INFINITY);
-        let mut ov = 0usize;
-        let mut cv = 0usize;
-        let mut tv = 0usize;
-        let mut drv = 0usize;
-        let mut dgav = 0usize;
-        let mut dgbv = 0usize;
-        for &sec in sections {
-            ov += sec.opaque.vertices.len();
-            cv += sec.alpha_cutout.vertices.len();
-            tv += sec.translucent.vertices.len();
-            drv += sec.diff_red.vertices.len();
-            dgav += sec.diff_gray_a.vertices.len();
-            dgbv += sec.diff_gray_b.vertices.len();
-            let (smin, smax) = mesh_xyz_bounds(sec, origin_xz[0], origin_xz[1], fb_min, fb_max);
-            if !sec.is_empty() {
-                min_v = min_v.min(smin);
-                max_v = max_v.max(smax);
-            }
-        }
-        let (aabb_min, aabb_max) = if min_v.is_finite() && max_v.is_finite() {
-            (min_v, max_v.max(min_v + Vec3::ONE))
-        } else {
-            (fb_min, fb_max)
-        };
-
-        let mut merged_o = MeshBucket::default();
-        let mut merged_c = MeshBucket::default();
-        let mut merged_t = MeshBucket::default();
-        let mut merged_dr = MeshBucket::default();
-        let mut merged_dga = MeshBucket::default();
-        let mut merged_dgb = MeshBucket::default();
-        merged_o.vertices.reserve(ov);
-        merged_c.vertices.reserve(cv);
-        merged_t.vertices.reserve(tv);
-        merged_dr.vertices.reserve(drv);
-        merged_dga.vertices.reserve(dgav);
-        merged_dgb.vertices.reserve(dgbv);
-        let mut po_slices: Vec<&[PackedCubeQuad]> = Vec::with_capacity(sections.len());
-        let mut pc_slices: Vec<&[PackedCubeQuad]> = Vec::with_capacity(sections.len());
-        let mut pt_slices: Vec<&[PackedCubeQuad]> = Vec::with_capacity(sections.len());
-        let mut pdr_slices: Vec<&[PackedCubeQuad]> = Vec::new();
-        let mut pdga_slices: Vec<&[PackedCubeQuad]> = Vec::new();
-        let mut pdgb_slices: Vec<&[PackedCubeQuad]> = Vec::new();
-        for &sec in sections {
-            merged_o.append(&sec.opaque);
-            merged_c.append(&sec.alpha_cutout);
-            merged_t.append(&sec.translucent);
-            merged_dr.append(&sec.diff_red);
-            merged_dga.append(&sec.diff_gray_a);
-            merged_dgb.append(&sec.diff_gray_b);
-            if !sec.packed_opaque.is_empty() {
-                po_slices.push(&sec.packed_opaque);
-            }
-            if !sec.packed_cutout.is_empty() {
-                pc_slices.push(&sec.packed_cutout);
-            }
-            if !sec.packed_translucent.is_empty() {
-                pt_slices.push(&sec.packed_translucent);
-            }
-            if !sec.packed_diff_red.is_empty() {
-                pdr_slices.push(&sec.packed_diff_red);
-            }
-            if !sec.packed_diff_gray_a.is_empty() {
-                pdga_slices.push(&sec.packed_diff_gray_a);
-            }
-            if !sec.packed_diff_gray_b.is_empty() {
-                pdgb_slices.push(&sec.packed_diff_gray_b);
-            }
-        }
-
-        let opaque = GpuBucket::from_bucket(device, &merged_o, "batch4x4_opaque");
-        let alpha_cutout = GpuBucket::from_bucket(device, &merged_c, "batch4x4_cutout");
-        let translucent = GpuBucket::from_bucket(device, &merged_t, "batch4x4_trans");
-        let diff_red = GpuBucket::from_bucket(device, &merged_dr, "batch4x4_diff_red");
-        let diff_gray_a = GpuBucket::from_bucket(device, &merged_dga, "batch4x4_diff_gray_a");
-        let diff_gray_b = GpuBucket::from_bucket(device, &merged_dgb, "batch4x4_diff_gray_b");
-        let packed_opaque = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &po_slices,
-            "batch4x4_packed_opaque",
-        );
-        let packed_cutout = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &pc_slices,
-            "batch4x4_packed_cutout",
-        );
-        let packed_translucent = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &pt_slices,
-            "batch4x4_packed_trans",
-        );
-        let packed_diff_red = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &pdr_slices,
-            "batch4x4_packed_diff_red",
-        );
-        let packed_diff_gray_a = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &pdga_slices,
-            "batch4x4_packed_diff_gray_a",
-        );
-        let packed_diff_gray_b = GpuPackedBucket::from_slices(
-            device,
-            packed_layout,
-            origin_xz,
-            &pdgb_slices,
-            "batch4x4_packed_diff_gray_b",
-        );
-        let total_bytes = opaque.as_ref().map_or(0, |b| b.bytes)
-            + alpha_cutout.as_ref().map_or(0, |b| b.bytes)
-            + translucent.as_ref().map_or(0, |b| b.bytes)
-            + packed_opaque.as_ref().map_or(0, |b| b.bytes)
-            + packed_cutout.as_ref().map_or(0, |b| b.bytes)
-            + packed_translucent.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_red.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_gray_a.as_ref().map_or(0, |b| b.bytes)
-            + packed_diff_gray_b.as_ref().map_or(0, |b| b.bytes)
-            + diff_red.as_ref().map_or(0, |b| b.bytes)
-            + diff_gray_a.as_ref().map_or(0, |b| b.bytes)
-            + diff_gray_b.as_ref().map_or(0, |b| b.bytes);
-
+    fn packed(fs_entry: &'a str) -> Self {
         Self {
-            aabb_min,
-            aabb_max,
-            opaque,
-            alpha_cutout,
-            translucent,
-            packed_opaque,
-            packed_cutout,
-            packed_translucent,
-            packed_diff_red,
-            packed_diff_gray_a,
-            packed_diff_gray_b,
-            diff_red,
-            diff_gray_a,
-            diff_gray_b,
-            total_bytes,
+            packed: true,
+            ..Self::standard(fs_entry)
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SectionMeshKey {
-    pub chunk: ChunkPos,
-    /// Specific section Y, or `i32::MIN` when the whole chunk is merged into one mesh.
-    pub section_y: i32,
-    pub lod: u8,
-}
-
-/// Key for an 8x8-chunk distant LOD super-region tile.
-/// - `lod == 1`: true 3D 2x2x2 greedy-meshed voxel LOD (mid-range)
-/// - `lod == 2`: true 3D 4x4x4 greedy-meshed voxel LOD (far horizon up to 128 chunks)
-/// - `lod == 3`: elevation-shaded flat top-down tile for 2D Chunk View
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LodRegionKey {
-    pub rx8: i32,
-    pub rz8: i32,
-    pub lod: u8,
-}
-
-struct GpuLodRegionMesh {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    opaque: Option<GpuBucket>,
-    translucent: Option<GpuBucket>,
-    total_bytes: usize,
-    /// 64-bit mask of which chunks inside this 8x8 super-region contain geometry.
-    /// Allows skipping the entire LOD draw call on the CPU when all present chunks are in LOD 0.
-    present_mask: u64,
-}
-
-impl GpuLodRegionMesh {
-    fn from_data(
-        device: &wgpu::Device,
-        key: LodRegionKey,
-        data: &SectionMeshData,
-    ) -> Option<Self> {
-        let opaque = GpuBucket::from_bucket(device, &data.opaque, "lod_region_opaque");
-        let translucent = GpuBucket::from_bucket(device, &data.translucent, "lod_region_trans");
-        if opaque.is_none() && translucent.is_none() {
-            return None;
-        }
-        let mut present_mask = 0u64;
-        let base_cx = key.rx8 * 8;
-        let base_cz = key.rz8 * 8;
-        for bucket in [&data.opaque, &data.translucent] {
-            for v in &bucket.vertices {
-                let cx = ((v.pos[0] + v.uv[0]) / 16.0).floor() as i32 - base_cx;
-                let cz = ((v.pos[2] + v.uv[1]) / 16.0).floor() as i32 - base_cz;
-                if (0..8).contains(&cx) && (0..8).contains(&cz) {
-                    present_mask |= 1u64 << ((cz * 8 + cx) as u32);
-                }
-            }
-        }
-        let (min_y, max_y) = mesh_y_bounds(data);
-        let aabb_min = Vec3::new((key.rx8 * 128) as f32, min_y, (key.rz8 * 128) as f32);
-        let aabb_max = Vec3::new(
-            aabb_min.x + 128.0,
-            max_y.max(min_y + 1.0),
-            aabb_min.z + 128.0,
-        );
-        let total_bytes = opaque.as_ref().map_or(0, |b| b.bytes)
-            + translucent.as_ref().map_or(0, |b| b.bytes);
-        Some(Self {
-            aabb_min,
-            aabb_max,
-            opaque,
-            translucent,
-            total_bytes,
-            present_mask,
-        })
     }
 }
 
@@ -728,9 +96,11 @@ pub struct WorldRenderer {
     overlay_line_pipeline: wgpu::RenderPipeline,
 
     terrain_bind_group: wgpu::BindGroup,
+    preview_bind_group: wgpu::BindGroup,
     sign_font_bind_group: wgpu::BindGroup,
     terrain_bind_layout: wgpu::BindGroupLayout,
     cam_uniform_buf: wgpu::Buffer,
+    preview_uniform_buf: wgpu::Buffer,
 
     packed_quad_bind_layout: wgpu::BindGroupLayout,
 
@@ -738,29 +108,26 @@ pub struct WorldRenderer {
     shared_quad_ibuf_quads: usize,
 
     overlay_bind_group: wgpu::BindGroup,
-    overlay_uniform_buf: wgpu::Buffer,
+    ov_tri_buf: DynamicVertexBuffer,
+    ov_line_buf: DynamicVertexBuffer,
+    sign_text_buf: DynamicVertexBuffer,
 
     atlas_texture: wgpu::Texture,
     atlas_sampler: wgpu::Sampler,
 
     depth_view: wgpu::TextureView,
     depth_size: (u32, u32),
-    surface_format: wgpu::TextureFormat,
+    backdrop_blur: BackdropBlur,
 
-    blur_pipeline: wgpu::RenderPipeline,
-    blur_blit_pipeline: wgpu::RenderPipeline,
-    blur_bind_layout: wgpu::BindGroupLayout,
-    blur_sampler: wgpu::Sampler,
-    blur_res: BackdropBlurResources,
-
-    cpu_sections: AHashMap<SectionMeshKey, SectionMeshData>,
+    cpu_sections: AHashMap<ChunkPos, SectionMeshData>,
     pending_lod0: AHashMap<ChunkPos, GpuSectionMesh>,
     lod0_batches: AHashMap<Lod0BatchKey, GpuSectionMesh>,
     dirty_batches: AHashMap<Lod0BatchKey, Instant>,
     lod0_region_masks: AHashMap<(i32, i32), u64>,
     cached_lod0_origin: [i32; 4],
-    cached_lod0_mask: Box<[[[u32; 4]; 16]; 32]>,
+    cached_lod0_mask: Box<Lod0MaskArray>,
     lod0_mask_dirty: bool,
+    lod0_mask_gpu_dirty: bool,
     lod_regions: AHashMap<LodRegionKey, GpuLodRegionMesh>,
     last_cam_chunk: ChunkPos,
     evicted_lod0: Vec<ChunkPos>,
@@ -773,7 +140,6 @@ pub struct WorldRenderer {
 
     preview_mesh: Option<GpuSectionMesh>,
     pub preview_origin: Vec3,
-    sign_text_mesh: Option<GpuBucket>,
     pub diff_params: [f32; 4],
     sel_min: [f32; 4],
     sel_max: [f32; 4],
@@ -801,7 +167,13 @@ impl WorldRenderer {
 
         let cam_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera_uniform"),
-            size: std::mem::size_of::<CameraUniform>() as u64,
+            size: CAM_UNIFORM_TOTAL_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let preview_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview_cam_uniform"),
+            size: CAM_UNIFORM_TOTAL_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -852,6 +224,13 @@ impl WorldRenderer {
             device,
             &terrain_bind_layout,
             &cam_uniform_buf,
+            &atlas_view,
+            &atlas_sampler,
+        );
+        let preview_bind_group = Self::make_terrain_bind_group(
+            device,
+            &terrain_bind_layout,
+            &preview_uniform_buf,
             &atlas_view,
             &atlas_sampler,
         );
@@ -917,264 +296,115 @@ impl WorldRenderer {
             ],
         };
 
-        let opaque_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_opaque",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            true,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let cutout_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_cutout",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            true,
-            None,
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_opaque_pipeline = make_terrain_pipeline(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_opaque",
-            surface_format,
-            None,
-            true,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_cutout_pipeline = make_terrain_pipeline(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_cutout",
-            surface_format,
-            None,
-            true,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_translucent_pipeline = make_terrain_pipeline(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_translucent",
-            surface_format,
-            None,
-            false,
-            Some(wgpu::Face::Back),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::DepthBiasState::default(),
-        );
-        // Compare diff overlay pipelines
-        let packed_depth_only_pipeline = make_terrain_pipeline_ext(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_depth_only",
-            surface_format,
-            None,
-            true,
-            wgpu::CompareFunction::Less,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::ColorWrites::empty(),
-            wgpu::DepthBiasState::default(),
-        );
-        let depth_only_pipeline = make_terrain_pipeline_ext(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_depth_only",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            true,
-            wgpu::CompareFunction::Less,
-            None,
-            None,
-            wgpu::ColorWrites::empty(),
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_diff_red_pipeline = make_terrain_pipeline(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_diff_red",
-            surface_format,
-            None,
-            true,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let diff_red_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_diff_red",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            true,
-            None,
-            None,
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_diff_gray_a_pipeline = make_terrain_pipeline_ext(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_diff_gray_a",
-            surface_format,
-            None,
-            false,
-            wgpu::CompareFunction::Equal,
-            Some(wgpu::Face::Back),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::ColorWrites::ALL,
-            wgpu::DepthBiasState::default(),
-        );
-        let diff_gray_a_pipeline = make_terrain_pipeline_ext(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_diff_gray_a",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            false,
-            wgpu::CompareFunction::Equal,
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::ColorWrites::ALL,
-            wgpu::DepthBiasState::default(),
-        );
-        let packed_diff_gray_b_pipeline = make_terrain_pipeline_ext(
-            device,
-            &packed_pipeline_layout,
-            &terrain_shader,
-            "vs_packed_quad",
-            "fs_packed_diff_gray_b",
-            surface_format,
-            None,
-            false,
-            wgpu::CompareFunction::Equal,
-            Some(wgpu::Face::Back),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::ColorWrites::ALL,
-            wgpu::DepthBiasState::default(),
-        );
-        let diff_gray_b_pipeline = make_terrain_pipeline_ext(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_diff_gray_b",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            false,
-            wgpu::CompareFunction::Equal,
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::ColorWrites::ALL,
-            wgpu::DepthBiasState::default(),
-        );
-        let lod_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_lod",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            true,
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::DepthBiasState {
+        let make_tp = |desc: TerrainPipelineDesc<'_>| {
+            let layout = if desc.packed {
+                &packed_pipeline_layout
+            } else {
+                &terrain_pipeline_layout
+            };
+            make_terrain_pipeline(
+                device,
+                layout,
+                &terrain_shader,
+                surface_format,
+                &terrain_vertex_layout,
+                &desc,
+            )
+        };
+
+        let opaque_pipeline = make_tp(TerrainPipelineDesc::standard("fs_opaque"));
+        let cutout_pipeline = make_tp(TerrainPipelineDesc {
+            cull_mode: None,
+            ..TerrainPipelineDesc::standard("fs_cutout")
+        });
+        let packed_opaque_pipeline = make_tp(TerrainPipelineDesc::packed("fs_packed_opaque"));
+        let packed_cutout_pipeline = make_tp(TerrainPipelineDesc::packed("fs_packed_cutout"));
+        let packed_translucent_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::packed("fs_packed_translucent")
+        });
+        let packed_depth_only_pipeline = make_tp(TerrainPipelineDesc {
+            write_mask: wgpu::ColorWrites::empty(),
+            ..TerrainPipelineDesc::packed("fs_packed_depth_only")
+        });
+        let depth_only_pipeline = make_tp(TerrainPipelineDesc {
+            cull_mode: None,
+            write_mask: wgpu::ColorWrites::empty(),
+            ..TerrainPipelineDesc::standard("fs_depth_only")
+        });
+        let packed_diff_red_pipeline = make_tp(TerrainPipelineDesc::packed("fs_packed_diff_red"));
+        let diff_red_pipeline = make_tp(TerrainPipelineDesc {
+            cull_mode: None,
+            ..TerrainPipelineDesc::standard("fs_diff_red")
+        });
+        let packed_diff_gray_a_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Equal,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::packed("fs_packed_diff_gray_a")
+        });
+        let diff_gray_a_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Equal,
+            cull_mode: None,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::standard("fs_diff_gray_a")
+        });
+        let packed_diff_gray_b_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Equal,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::packed("fs_packed_diff_gray_b")
+        });
+        let diff_gray_b_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Equal,
+            cull_mode: None,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::standard("fs_diff_gray_b")
+        });
+        let lod_pipeline = make_tp(TerrainPipelineDesc {
+            bias: wgpu::DepthBiasState {
                 constant: 2,
                 slope_scale: 1.0,
                 clamp: 0.0,
             },
-        );
-        let lod_translucent_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_lod_translucent",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            false,
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::DepthBiasState {
+            ..TerrainPipelineDesc::standard("fs_lod")
+        });
+        let lod_translucent_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            cull_mode: None,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            bias: wgpu::DepthBiasState {
                 constant: 1,
                 slope_scale: 0.5,
                 clamp: 0.0,
             },
-        );
-        let translucent_pipeline = make_terrain_pipeline(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_translucent",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            false,
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::DepthBiasState::default(),
-        );
-        let sign_text_pipeline = make_terrain_pipeline_ext(
-            device,
-            &terrain_pipeline_layout,
-            &terrain_shader,
-            "vs_main",
-            "fs_sign_text",
-            surface_format,
-            Some(&terrain_vertex_layout),
-            false,
-            wgpu::CompareFunction::LessEqual,
-            Some(wgpu::Face::Back),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::ColorWrites::ALL,
-            wgpu::DepthBiasState {
+            ..TerrainPipelineDesc::standard("fs_lod_translucent")
+        });
+        let translucent_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            cull_mode: None,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..TerrainPipelineDesc::standard("fs_translucent")
+        });
+        let sign_text_pipeline = make_tp(TerrainPipelineDesc {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            bias: wgpu::DepthBiasState {
                 constant: -2,
                 slope_scale: -1.0,
                 clamp: 0.0,
             },
-        );
+            ..TerrainPipelineDesc::standard("fs_sign_text")
+        });
 
         let shared_quad_ibuf_quads = 65536usize;
         let shared_quad_ibuf = create_shared_quad_ibuf(device, shared_quad_ibuf_quads);
 
-        let overlay_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay_uniform"),
-            size: std::mem::size_of::<OverlayUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // Overlays reuse the leading 64-byte `view_proj` mat4 of `cam_uniform_buf` directly.
         let overlay_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("overlay_bind_layout"),
@@ -1184,7 +414,7 @@ impl WorldRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: NonZeroU64::new(64),
                     },
                     count: None,
                 }],
@@ -1194,7 +424,11 @@ impl WorldRenderer {
             layout: &overlay_bind_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: overlay_uniform_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &cam_uniform_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(64),
+                }),
             }],
         });
         let overlay_pipeline_layout =
@@ -1236,71 +470,10 @@ impl WorldRenderer {
             wgpu::PrimitiveTopology::LineList,
         );
 
-        let depth_view = create_depth_view(device, width.max(1), height.max(1));
-
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("blur.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blur.wgsl").into()),
-        });
-        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("blur_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let blur_bind_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("blur_bind_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let blur_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("blur_pipeline_layout"),
-                bind_group_layouts: &[Some(&blur_bind_layout)],
-                immediate_size: 0,
-            });
-        let blur_pipeline =
-            make_blur_pipeline(device, &blur_pipeline_layout, &blur_shader, "fs_blur", surface_format);
-        let blur_blit_pipeline =
-            make_blur_pipeline(device, &blur_pipeline_layout, &blur_shader, "fs_blit", surface_format);
-        let blur_res = create_backdrop_blur_resources(
-            device,
-            &blur_bind_layout,
-            &blur_sampler,
-            surface_format,
-            width.max(1),
-            height.max(1),
-        );
+        let w = width.max(1);
+        let h = height.max(1);
+        let depth_view = create_depth_view(device, w, h);
+        let backdrop_blur = BackdropBlur::new(device, surface_format, w, h);
 
         Self {
             opaque_pipeline,
@@ -1323,24 +496,23 @@ impl WorldRenderer {
             overlay_tri_pipeline,
             overlay_line_pipeline,
             terrain_bind_group,
+            preview_bind_group,
             sign_font_bind_group,
             terrain_bind_layout,
             cam_uniform_buf,
+            preview_uniform_buf,
             packed_quad_bind_layout,
             shared_quad_ibuf,
             shared_quad_ibuf_quads,
             overlay_bind_group,
-            overlay_uniform_buf,
+            ov_tri_buf: DynamicVertexBuffer::default(),
+            ov_line_buf: DynamicVertexBuffer::default(),
+            sign_text_buf: DynamicVertexBuffer::default(),
             atlas_texture,
             atlas_sampler,
             depth_view,
-            depth_size: (width.max(1), height.max(1)),
-            surface_format,
-            blur_pipeline,
-            blur_blit_pipeline,
-            blur_bind_layout,
-            blur_sampler,
-            blur_res,
+            depth_size: (w, h),
+            backdrop_blur,
             cpu_sections: AHashMap::new(),
             pending_lod0: AHashMap::new(),
             lod0_batches: AHashMap::new(),
@@ -1349,6 +521,7 @@ impl WorldRenderer {
             cached_lod0_origin: [0; 4],
             cached_lod0_mask: Box::new([[[0; 4]; 16]; 32]),
             lod0_mask_dirty: true,
+            lod0_mask_gpu_dirty: true,
             lod_regions: AHashMap::new(),
             last_cam_chunk: ChunkPos::new(0, 0),
             evicted_lod0: Vec::new(),
@@ -1359,7 +532,6 @@ impl WorldRenderer {
             grid_line_buf: None,
             preview_mesh: None,
             preview_origin: Vec3::ZERO,
-            sign_text_mesh: None,
             diff_params: [0.55, 0.85, 0.62, 0.0],
             sel_min: [0.0; 4],
             sel_max: [0.0; 4],
@@ -1394,6 +566,14 @@ impl WorldRenderer {
         })
     }
 
+    fn ensure_shared_quad_ibuf(&mut self, device: &wgpu::Device, required_quads: usize) {
+        if required_quads > self.shared_quad_ibuf_quads {
+            let new_cap = required_quads.next_power_of_two();
+            self.shared_quad_ibuf = create_shared_quad_ibuf(device, new_cap);
+            self.shared_quad_ibuf_quads = new_cap;
+        }
+    }
+
     /// Highlights all terrain block surfaces strictly inside `[min, max)` with the given accent color
     /// directly in the terrain shader (zero CPU re-meshing, pixel-exact even across greedy-merged quads).
     pub fn set_selection_highlight(
@@ -1412,9 +592,21 @@ impl WorldRenderer {
         }
     }
 
-    pub fn set_sign_text_mesh(&mut self, device: &wgpu::Device, bucket: Option<&MeshBucket>) {
-        self.sign_text_mesh =
-            bucket.and_then(|b| GpuBucket::from_bucket(device, b, "sign_text_mesh"));
+    pub fn set_sign_text_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bucket: Option<&MeshBucket>,
+    ) {
+        if let Some(b) = bucket
+            && !b.is_empty()
+        {
+            self.ensure_shared_quad_ibuf(device, b.quad_count());
+            self.sign_text_buf
+                .upload(device, queue, &b.vertices, "sign_text_mesh");
+        } else {
+            self.sign_text_buf.clear();
+        }
     }
 
     pub fn update_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &TextureAtlas) {
@@ -1427,6 +619,13 @@ impl WorldRenderer {
             &view,
             &self.atlas_sampler,
         );
+        self.preview_bind_group = Self::make_terrain_bind_group(
+            device,
+            &self.terrain_bind_layout,
+            &self.preview_uniform_buf,
+            &view,
+            &self.atlas_sampler,
+        );
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -1434,14 +633,7 @@ impl WorldRenderer {
         let h = height.max(1);
         if self.depth_size != (w, h) {
             self.depth_view = create_depth_view(device, w, h);
-            self.blur_res = create_backdrop_blur_resources(
-                device,
-                &self.blur_bind_layout,
-                &self.blur_sampler,
-                self.surface_format,
-                w,
-                h,
-            );
+            self.backdrop_blur.resize(device, w, h);
             self.depth_size = (w, h);
         }
     }
@@ -1455,143 +647,49 @@ impl WorldRenderer {
         target_view: &wgpu::TextureView,
         rect_px: [u32; 4],
     ) {
-        let (full_w, full_h) = self.depth_size;
-        let x0 = rect_px[0].min(full_w);
-        let y0 = rect_px[1].min(full_h);
-        let rw = rect_px[2].min(full_w.saturating_sub(x0));
-        let rh = rect_px[3].min(full_h.saturating_sub(y0));
-        if rw == 0 || rh == 0 {
-            return;
-        }
-
-        // Copy only the left panel rectangle (+16px margin for filter taps) from the rendered 3D surface
-        let copy_w = (rw + 16).min(full_w.saturating_sub(x0));
-        let copy_h = (rh + 16).min(full_h.saturating_sub(y0));
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: surface_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.blur_res.capture_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: copy_w,
-                height: copy_h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let (qw_total, qh_total) = self.blur_res.quarter_size;
-        let qx0 = (x0 / 4).min(qw_total.saturating_sub(1));
-        let qy0 = (y0 / 4).min(qh_total.saturating_sub(1));
-        let qw = ((rw + 19) / 4).clamp(1, qw_total.saturating_sub(qx0));
-        let qh = ((rh + 19) / 4).clamp(1, qh_total.saturating_sub(qy0));
-
-        // Pass 1: Horizontal 9-tap Gaussian downsample + blur (capture_tex -> ping_view)
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("backdrop_blur_h"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.blur_res.ping_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &self.blur_res.h_bind_group, &[]);
-            pass.set_scissor_rect(qx0, qy0, qw, qh);
-            pass.draw(0..3, 0..1);
-        }
-
-        // Pass 2: Vertical 9-tap Gaussian blur (ping_view -> pong_view)
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("backdrop_blur_v"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.blur_res.pong_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &self.blur_res.v_bind_group, &[]);
-            pass.set_scissor_rect(qx0, qy0, qw, qh);
-            pass.draw(0..3, 0..1);
-        }
-
-        // Pass 3: Composite blurred backdrop strictly inside the left panel rectangle on target_view
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("backdrop_blur_composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blur_blit_pipeline);
-            pass.set_bind_group(0, &self.blur_res.blit_bind_group, &[]);
-            pass.set_scissor_rect(x0, y0, rw, rh);
-            pass.draw(0..3, 0..1);
-        }
+        self.backdrop_blur
+            .apply(encoder, surface_tex, target_view, self.depth_size, rect_px);
     }
 
     pub fn upload_section(
         &mut self,
         device: &wgpu::Device,
-        key: SectionMeshKey,
+        chunk: ChunkPos,
         data: SectionMeshData,
     ) {
-        self.remove_section(&key);
+        self.remove_chunk_lod0_only(chunk);
         if data.is_empty() {
             return;
         }
         // Upload a lightweight single-chunk GPU buffer immediately (~40 us) so the chunk appears
         // on screen right away, and coalesce the 4x4 super-batch merge so we only merge ONCE
         // when the 4x4 batch fills up or settles (eliminating 37-112 ms main-thread freezes!).
-        let gpu_chunk = GpuSectionMesh::from_data(device, &self.packed_quad_bind_layout, key, &data);
+        let gpu_chunk =
+            GpuSectionMesh::from_chunk(device, &self.packed_quad_bind_layout, chunk, &data);
+        self.ensure_shared_quad_ibuf(device, gpu_chunk.max_quads());
         self.vram_bytes += gpu_chunk.total_bytes;
-        if let Some(old) = self.pending_lod0.insert(key.chunk, gpu_chunk) {
+        if let Some(old) = self.pending_lod0.insert(chunk, gpu_chunk) {
             self.vram_bytes = self.vram_bytes.saturating_sub(old.total_bytes);
         }
-        self.cpu_sections.insert(key, data);
-        let rx8 = key.chunk.cx().div_euclid(8);
-        let rz8 = key.chunk.cz().div_euclid(8);
-        let lx = key.chunk.cx().rem_euclid(8) as u32;
-        let lz = key.chunk.cz().rem_euclid(8) as u32;
+        self.cpu_sections.insert(chunk, data);
+        let rx8 = chunk.cx().div_euclid(8);
+        let rz8 = chunk.cz().div_euclid(8);
+        let lx = chunk.cx().rem_euclid(8) as u32;
+        let lz = chunk.cz().rem_euclid(8) as u32;
         *self.lod0_region_masks.entry((rx8, rz8)).or_insert(0) |= 1u64 << (lz * 8 + lx);
+
+        let bkey = Lod0BatchKey::from_chunk(chunk);
+        let now = Instant::now();
+        // Preserve any past immediate-flush timestamp set by `remove_chunk_lod0_only` so edited
+        // chunks inside an existing 4x4 batch flush immediately instead of z-fighting for 180ms.
         self.dirty_batches
-            .insert(Lod0BatchKey::from_chunk(key.chunk), Instant::now());
+            .entry(bkey)
+            .and_modify(|touched| {
+                if now.saturating_duration_since(*touched) < Duration::from_millis(500) {
+                    *touched = now;
+                }
+            })
+            .or_insert(now);
         self.lod0_mask_dirty = true;
         self.enforce_vram_budget();
     }
@@ -1617,17 +715,15 @@ impl WorldRenderer {
                 let mut count = 0usize;
                 for dz in 0..4 {
                     for dx in 0..4 {
-                        let k = SectionMeshKey {
-                            chunk: ChunkPos::new(base_cx + dx, base_cz + dz),
-                            section_y: i32::MIN,
-                            lod: 0,
-                        };
-                        if self.cpu_sections.contains_key(&k) {
+                        if self
+                            .cpu_sections
+                            .contains_key(&ChunkPos::new(base_cx + dx, base_cz + dz))
+                        {
                             count += 1;
                         }
                     }
                 }
-                if count == 16 { Some(bkey) } else { None }
+                (count == 16).then_some(bkey)
             })
             .collect();
 
@@ -1658,12 +754,7 @@ impl WorldRenderer {
                     if let Some(old_p) = self.pending_lod0.remove(&cp) {
                         self.vram_bytes = self.vram_bytes.saturating_sub(old_p.total_bytes);
                     }
-                    let k = SectionMeshKey {
-                        chunk: cp,
-                        section_y: i32::MIN,
-                        lod: 0,
-                    };
-                    if let Some(sec_data) = self.cpu_sections.get(&k)
+                    if let Some(sec_data) = self.cpu_sections.get(&cp)
                         && !sec_data.is_empty()
                     {
                         batch_sections.push(sec_data);
@@ -1677,8 +768,10 @@ impl WorldRenderer {
                     bkey,
                     &batch_sections,
                 );
+                let batch_max_quads = gpu_batch.max_quads();
                 self.vram_bytes += gpu_batch.total_bytes;
                 self.lod0_batches.insert(bkey, gpu_batch);
+                self.ensure_shared_quad_ibuf(device, batch_max_quads);
             }
         }
         mcedit_core::profiler::add(mcedit_core::profiler::Counter::BatchesRebuilt, rebuilt);
@@ -1695,6 +788,7 @@ impl WorldRenderer {
         let Some(mesh) = GpuLodRegionMesh::from_data(device, key, data) else {
             return;
         };
+        self.ensure_shared_quad_ibuf(device, mesh.max_quads());
         self.vram_bytes += mesh.total_bytes;
         self.lod_regions.insert(key, mesh);
         self.enforce_vram_budget();
@@ -1741,82 +835,121 @@ impl WorldRenderer {
         let cam_cz = self.last_cam_chunk.cz() as i64;
         self.cpu_sections
             .keys()
-            .map(|k| {
-                let dx = k.chunk.cx() as i64 - cam_cx;
-                let dz = k.chunk.cz() as i64 - cam_cz;
+            .map(|cp| {
+                let dx = cp.cx() as i64 - cam_cx;
+                let dz = cp.cz() as i64 - cam_cz;
                 dx * dx + dz * dz
             })
             .max()
     }
 
+    fn clear_lod0_region_bit(&mut self, pos: ChunkPos) {
+        let rx8 = pos.cx().div_euclid(8);
+        let rz8 = pos.cz().div_euclid(8);
+        let lx = pos.cx().rem_euclid(8) as u32;
+        let lz = pos.cz().rem_euclid(8) as u32;
+        if let Some(mask) = self.lod0_region_masks.get_mut(&(rx8, rz8)) {
+            *mask &= !(1u64 << (lz * 8 + lx));
+            if *mask == 0 {
+                self.lod0_region_masks.remove(&(rx8, rz8));
+            }
+        }
+    }
+
     fn enforce_vram_budget(&mut self) {
+        if self.vram_bytes <= self.vram_limit_bytes {
+            return;
+        }
         let cam_cx = self.last_cam_chunk.cx() as i64;
         let cam_cz = self.last_cam_chunk.cz() as i64;
-        while self.vram_bytes > self.vram_limit_bytes {
-            // 1. Always evict the furthest LOD super-region from the camera first.
-            let furthest_lod = self
+
+        // 1. Evict furthest LOD super-regions first in O(N log N)
+        if !self.lod_regions.is_empty() {
+            let mut lod_order: Vec<(i64, LodRegionKey)> = self
                 .lod_regions
                 .keys()
-                .copied()
-                .max_by_key(|k| {
+                .map(|&k| {
                     let dx = k.rx8 as i64 * 8 + 4 - cam_cx;
                     let dz = k.rz8 as i64 * 8 + 4 - cam_cz;
-                    dx * dx + dz * dz
-                });
-            if let Some(evict) = furthest_lod {
+                    (dx * dx + dz * dz, k)
+                })
+                .collect();
+            lod_order.sort_unstable_by_key(|&(d, _)| d);
+            while self.vram_bytes > self.vram_limit_bytes {
+                let Some((_, evict)) = lod_order.pop() else {
+                    break;
+                };
                 if let Some(m) = self.lod_regions.remove(&evict) {
                     self.vram_bytes = self.vram_bytes.saturating_sub(m.total_bytes);
                     self.evicted_lod_regions.push(evict);
                 }
-                continue;
             }
+        }
 
-            // 2. Only if all LOD regions are already evicted, evict the furthest LOD 0 chunk.
-            let furthest_lod0 = self
-                .cpu_sections
+        // 2. Evict furthest pending single-chunk LOD 0 meshes (no batch rebuilds)
+        if self.vram_bytes > self.vram_limit_bytes && !self.pending_lod0.is_empty() {
+            let mut pending_order: Vec<(i64, ChunkPos)> = self
+                .pending_lod0
                 .keys()
-                .copied()
-                .max_by_key(|k| {
-                    let dx = k.chunk.cx() as i64 - cam_cx;
-                    let dz = k.chunk.cz() as i64 - cam_cz;
-                    dx * dx + dz * dz
-                });
-            if let Some(evict) = furthest_lod0 {
-                self.remove_section(&evict);
-                let bkey = Lod0BatchKey::from_chunk(evict.chunk);
+                .map(|&cp| {
+                    let dx = cp.cx() as i64 - cam_cx;
+                    let dz = cp.cz() as i64 - cam_cz;
+                    (dx * dx + dz * dz, cp)
+                })
+                .collect();
+            pending_order.sort_unstable_by_key(|&(d, _)| d);
+            while self.vram_bytes > self.vram_limit_bytes {
+                let Some((_, cp)) = pending_order.pop() else {
+                    break;
+                };
+                if let Some(m) = self.pending_lod0.remove(&cp) {
+                    self.vram_bytes = self.vram_bytes.saturating_sub(m.total_bytes);
+                }
+                if self.cpu_sections.remove(&cp).is_some() {
+                    self.clear_lod0_region_bit(cp);
+                    self.lod0_mask_dirty = true;
+                    self.evicted_lod0.push(cp);
+                }
+            }
+        }
+
+        // 3. Evict whole furthest 4x4 LOD 0 batches atomically so remaining chunks don't
+        //    immediately re-merge and thrash right back over the VRAM limit.
+        if self.vram_bytes > self.vram_limit_bytes && !self.lod0_batches.is_empty() {
+            let mut batch_order: Vec<(i64, Lod0BatchKey)> = self
+                .lod0_batches
+                .keys()
+                .map(|&bkey| {
+                    let dx = bkey.bx4 as i64 * 4 + 2 - cam_cx;
+                    let dz = bkey.bz4 as i64 * 4 + 2 - cam_cz;
+                    (dx * dx + dz * dz, bkey)
+                })
+                .collect();
+            batch_order.sort_unstable_by_key(|&(d, _)| d);
+            while self.vram_bytes > self.vram_limit_bytes {
+                let Some((_, bkey)) = batch_order.pop() else {
+                    break;
+                };
                 if let Some(m) = self.lod0_batches.remove(&bkey) {
                     self.vram_bytes = self.vram_bytes.saturating_sub(m.total_bytes);
                 }
-                self.dirty_batches
-                    .insert(bkey, Instant::now() - Duration::from_secs(1));
-                self.evicted_lod0.push(evict.chunk);
-                continue;
+                self.dirty_batches.remove(&bkey);
+                let base_cx = bkey.bx4 * 4;
+                let base_cz = bkey.bz4 * 4;
+                for dz in 0..4 {
+                    for dx in 0..4 {
+                        let cp = ChunkPos::new(base_cx + dx, base_cz + dz);
+                        if let Some(old_p) = self.pending_lod0.remove(&cp) {
+                            self.vram_bytes = self.vram_bytes.saturating_sub(old_p.total_bytes);
+                        }
+                        if self.cpu_sections.remove(&cp).is_some() {
+                            self.clear_lod0_region_bit(cp);
+                            self.lod0_mask_dirty = true;
+                            self.evicted_lod0.push(cp);
+                        }
+                    }
+                }
             }
-
-            break;
-        }
-    }
-
-    pub fn remove_section(&mut self, key: &SectionMeshKey) {
-        if let Some(old_p) = self.pending_lod0.remove(&key.chunk) {
-            self.vram_bytes = self.vram_bytes.saturating_sub(old_p.total_bytes);
-        }
-        if self.cpu_sections.remove(key).is_some() {
-            let rx8 = key.chunk.cx().div_euclid(8);
-            let rz8 = key.chunk.cz().div_euclid(8);
-            let lx = key.chunk.cx().rem_euclid(8) as u32;
-            let lz = key.chunk.cz().rem_euclid(8) as u32;
-            if let Some(mask) = self.lod0_region_masks.get_mut(&(rx8, rz8)) {
-                *mask &= !(1u64 << (lz * 8 + lx));
-            }
-            let bkey = Lod0BatchKey::from_chunk(key.chunk);
-            if self.lod0_batches.contains_key(&bkey) {
-                self.dirty_batches
-                    .insert(bkey, Instant::now() - Duration::from_secs(1));
-            } else {
-                self.dirty_batches.insert(bkey, Instant::now());
-            }
-            self.lod0_mask_dirty = true;
         }
     }
 
@@ -1827,12 +960,20 @@ impl WorldRenderer {
     }
 
     pub fn remove_chunk_lod0_only(&mut self, pos: ChunkPos) {
-        let k = SectionMeshKey {
-            chunk: pos,
-            section_y: i32::MIN,
-            lod: 0,
-        };
-        self.remove_section(&k);
+        if let Some(old_p) = self.pending_lod0.remove(&pos) {
+            self.vram_bytes = self.vram_bytes.saturating_sub(old_p.total_bytes);
+        }
+        if self.cpu_sections.remove(&pos).is_some() {
+            self.clear_lod0_region_bit(pos);
+            let bkey = Lod0BatchKey::from_chunk(pos);
+            if self.lod0_batches.contains_key(&bkey) {
+                self.dirty_batches
+                    .insert(bkey, Instant::now() - Duration::from_secs(1));
+            } else {
+                self.dirty_batches.insert(bkey, Instant::now());
+            }
+            self.lod0_mask_dirty = true;
+        }
     }
 
     pub fn invalidate_chunk(&mut self, pos: ChunkPos) {
@@ -1851,6 +992,7 @@ impl WorldRenderer {
         self.dirty_batches.clear();
         self.lod0_region_masks.clear();
         self.lod0_mask_dirty = true;
+        self.lod0_mask_gpu_dirty = true;
         self.lod_regions.clear();
         self.evicted_lod0.clear();
         self.evicted_lod_regions.clear();
@@ -1895,22 +1037,26 @@ impl WorldRenderer {
     ) {
         self.preview_origin = origin;
         self.preview_mesh = data.filter(|d| !d.is_empty()).map(|d| {
-            GpuSectionMesh::from_data(
+            GpuSectionMesh::from_chunk(
                 device,
                 &self.packed_quad_bind_layout,
-                SectionMeshKey {
-                    chunk: ChunkPos::new(0, 0),
-                    section_y: i32::MIN,
-                    lod: 0,
-                },
+                ChunkPos::new(0, 0),
                 d,
             )
         });
+        if let Some(pm) = &self.preview_mesh {
+            let max_q = pm.max_quads();
+            self.ensure_shared_quad_ibuf(device, max_q);
+        }
     }
 
     /// Returns `(lod0_chunk_meshes, lod_region_meshes, total_vram_bytes)`.
     pub fn stats(&self) -> (usize, usize, usize) {
-        (self.cpu_sections.len(), self.lod_regions.len(), self.vram_bytes)
+        (
+            self.cpu_sections.len(),
+            self.lod_regions.len(),
+            self.vram_bytes,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1937,15 +1083,15 @@ impl WorldRenderer {
         if is_2d || self.cpu_sections.is_empty() {
             self.cached_lod0_origin = [0i32; 4];
         } else {
-            let origin_cx = (camera.pos.x / 16.0).floor() as i32 - 128;
-            let origin_cz = (camera.pos.z / 16.0).floor() as i32 - 128;
+            let origin_cx = self.last_cam_chunk.cx() - 128;
+            let origin_cz = self.last_cam_chunk.cz() - 128;
             let desired_origin = [origin_cx, origin_cz, 1, 0];
             if self.lod0_mask_dirty || self.cached_lod0_origin != desired_origin {
                 self.cached_lod0_origin = desired_origin;
                 self.cached_lod0_mask.fill([[0u32; 4]; 16]);
-                for k in self.cpu_sections.keys() {
-                    let rx = k.chunk.cx() - origin_cx;
-                    let rz = k.chunk.cz() - origin_cz;
+                for cp in self.cpu_sections.keys() {
+                    let rx = cp.cx() - origin_cx;
+                    let rz = cp.cz() - origin_cz;
                     if (0..256).contains(&rx) && (0..256).contains(&rz) {
                         let bit = ((rz as u32) << 8) | (rx as u32);
                         let word_idx = (bit >> 5) as usize;
@@ -1957,127 +1103,50 @@ impl WorldRenderer {
                     }
                 }
                 self.lod0_mask_dirty = false;
+                self.lod0_mask_gpu_dirty = true;
             }
         }
 
-        let cam_u = CameraUniform {
+        // Write 144-byte camera header every frame; only upload the 8 KB lod0_mask when dirty.
+        let cam_header = CameraHeaderUniform {
             view_proj: vp.to_cols_array_2d(),
-            cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
             diff_params: self.diff_params,
             sel_min: self.sel_min,
             sel_max: self.sel_max,
             sel_color: self.sel_color,
             lod0_origin: self.cached_lod0_origin,
-            lod0_mask: *self.cached_lod0_mask,
         };
-        queue.write_buffer(&self.cam_uniform_buf, 0, bytemuck::bytes_of(&cam_u));
+        queue.write_buffer(&self.cam_uniform_buf, 0, bytemuck::bytes_of(&cam_header));
+        if self.lod0_mask_gpu_dirty {
+            queue.write_buffer(
+                &self.cam_uniform_buf,
+                CAM_HEADER_BYTES,
+                bytemuck::bytes_of(&*self.cached_lod0_mask),
+            );
+            self.lod0_mask_gpu_dirty = false;
+        }
 
-        let ov_u = OverlayUniform {
-            view_proj: vp.to_cols_array_2d(),
-        };
-        queue.write_buffer(&self.overlay_uniform_buf, 0, bytemuck::bytes_of(&ov_u));
-
-        let preview_vp = vp * Mat4::from_translation(self.preview_origin);
-        let mut preview_uniform_buf = None;
-        let mut preview_bind_group = None;
         if self.preview_mesh.is_some() {
-            let pu = CameraUniform {
+            let preview_vp = vp * Mat4::from_translation(self.preview_origin);
+            let preview_header = CameraHeaderUniform {
                 view_proj: preview_vp.to_cols_array_2d(),
-                cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
                 diff_params: self.diff_params,
                 sel_min: [0.0; 4],
                 sel_max: [0.0; 4],
                 sel_color: [0.0; 4],
                 lod0_origin: [0; 4],
-                lod0_mask: [[[0; 4]; 16]; 32],
             };
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("preview_cam_u"),
-                contents: bytemuck::bytes_of(&pu),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let tex_view = self
-                .atlas_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = Self::make_terrain_bind_group(
-                device,
-                &self.terrain_bind_layout,
-                &buf,
-                &tex_view,
-                &self.atlas_sampler,
+            queue.write_buffer(
+                &self.preview_uniform_buf,
+                0,
+                bytemuck::bytes_of(&preview_header),
             );
-            preview_uniform_buf = Some(buf);
-            preview_bind_group = Some(bg);
         }
-        let _ = preview_uniform_buf;
 
-        let ov_tri_buf = if !overlays.tri_verts.is_empty() {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("overlay_tris"),
-                contents: bytemuck::cast_slice(&overlays.tri_verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
-        let ov_line_buf = if !overlays.line_verts.is_empty() {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("overlay_lines"),
-                contents: bytemuck::cast_slice(&overlays.line_verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
-
-        // Ensure shared static quad index buffer is large enough for the biggest vertex or packed bucket
-        let mut max_quads = 0usize;
-        for s in self.lod0_batches.values().chain(self.pending_lod0.values()) {
-            for b in [
-                &s.opaque,
-                &s.alpha_cutout,
-                &s.translucent,
-                &s.diff_red,
-                &s.diff_gray_a,
-                &s.diff_gray_b,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                max_quads = max_quads.max(b.quad_count);
-            }
-            for b in [
-                &s.packed_opaque,
-                &s.packed_cutout,
-                &s.packed_translucent,
-                &s.packed_diff_red,
-                &s.packed_diff_gray_a,
-                &s.packed_diff_gray_b,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                max_quads = max_quads.max(b.quad_count);
-            }
-        }
-        for r in self.lod_regions.values() {
-            for b in [&r.opaque, &r.translucent].into_iter().flatten() {
-                max_quads = max_quads.max(b.quad_count);
-            }
-        }
-        if let Some(pm) = &self.preview_mesh
-            && let Some(b) = &pm.translucent
-        {
-            max_quads = max_quads.max(b.quad_count);
-        }
-        if let Some(st) = &self.sign_text_mesh {
-            max_quads = max_quads.max(st.quad_count);
-        }
-        if max_quads > self.shared_quad_ibuf_quads {
-            let new_cap = max_quads.next_power_of_two();
-            self.shared_quad_ibuf = create_shared_quad_ibuf(device, new_cap);
-            self.shared_quad_ibuf_quads = new_cap;
-        }
+        self.ov_tri_buf
+            .upload(device, queue, &overlays.tri_verts, "overlay_tris");
+        self.ov_line_buf
+            .upload(device, queue, &overlays.line_verts, "overlay_lines");
 
         let cam_pos = camera.pos;
         let mut visible_sections: Vec<(&GpuSectionMesh, f32, u8)> = if !is_2d {
@@ -2127,56 +1196,8 @@ impl WorldRenderer {
             visible_lods.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         }
 
-        {
-            let mut calls = 0u64;
-            let mut indices = 0u64;
-            for (s, _, face_mask) in &visible_sections {
-                for b in [
-                    &s.opaque,
-                    &s.alpha_cutout,
-                    &s.translucent,
-                    &s.diff_red,
-                    &s.diff_gray_a,
-                    &s.diff_gray_b,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    calls += 1;
-                    indices += b.index_count as u64;
-                }
-                for b in [
-                    &s.packed_opaque,
-                    &s.packed_cutout,
-                    &s.packed_translucent,
-                    &s.packed_diff_red,
-                    &s.packed_diff_gray_a,
-                    &s.packed_diff_gray_b,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let mut vis_idx = 0u64;
-                    for (f, &(st, en)) in b.face_ranges.iter().enumerate() {
-                        if (face_mask & (1u8 << f)) != 0 {
-                            vis_idx += (en - st) as u64;
-                        }
-                    }
-                    if vis_idx > 0 {
-                        calls += 1;
-                        indices += vis_idx;
-                    }
-                }
-            }
-            for (r, _) in &visible_lods {
-                for b in [&r.opaque, &r.translucent].into_iter().flatten() {
-                    calls += 1;
-                    indices += b.index_count as u64;
-                }
-            }
-            mcedit_core::profiler::add(mcedit_core::profiler::Counter::DrawCalls, calls);
-            mcedit_core::profiler::add(mcedit_core::profiler::Counter::Triangles, indices / 3);
-        }
+        let mut calls = 0u64;
+        let mut indices = 0u64;
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2212,218 +1233,277 @@ impl WorldRenderer {
             pass.set_index_buffer(self.shared_quad_ibuf.slice(..), wgpu::IndexFormat::Uint32);
 
             if !is_2d {
-                // 1a. LOD 0 Opaque (Sodium-style 8-byte packed cube quads, front-to-back + 6-face culled)
-                pass.set_pipeline(&self.packed_opaque_pipeline);
-                for (s, _, face_mask) in &visible_sections {
-                    if let Some(b) = &s.packed_opaque {
-                        draw_packed_visible_faces(&mut pass, b, *face_mask);
-                    }
-                }
+                // 1. LOD 0 Opaque (packed cube quads + non-cube shapes)
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_opaque_pipeline,
+                    &visible_sections,
+                    |s| s.packed_opaque.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.opaque_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.opaque.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 1b. LOD 0 Opaque (non-cube blocks: stairs, slabs, fences, etc.)
-                pass.set_pipeline(&self.opaque_pipeline);
-                for (s, _, _) in &visible_sections {
-                    if let Some(b) = &s.opaque {
-                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                        pass.draw_indexed(0..b.index_count, 0, 0..1);
-                    }
-                }
+                // 2. LOD 0 Alpha Cutout
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_cutout_pipeline,
+                    &visible_sections,
+                    |s| s.packed_cutout.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.cutout_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.alpha_cutout.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 2a. LOD 0 Alpha Cutout (packed cube quads: leaves, glass, backface + 6-face culled)
-                pass.set_pipeline(&self.packed_cutout_pipeline);
-                for (s, _, face_mask) in &visible_sections {
-                    if let Some(b) = &s.packed_cutout {
-                        draw_packed_visible_faces(&mut pass, b, *face_mask);
-                    }
-                }
-
-                // 2b. LOD 0 Alpha Cutout (non-cube: grass, flowers, torches, etc.)
-                pass.set_pipeline(&self.cutout_pipeline);
-                for (s, _, _) in &visible_sections {
-                    if let Some(b) = &s.alpha_cutout {
-                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                        pass.draw_indexed(0..b.index_count, 0, 0..1);
-                    }
-                }
-
-                // 2c. World Compare Mismatched Blocks (Semi-transparent Red tint over texture, depth-writing)
-                let has_diff_red = visible_sections
-                    .iter()
-                    .any(|(s, _, _)| s.packed_diff_red.is_some() || s.diff_red.is_some());
-                if has_diff_red {
-                    pass.set_pipeline(&self.packed_diff_red_pipeline);
-                    for (s, _, face_mask) in &visible_sections {
-                        if let Some(b) = &s.packed_diff_red {
-                            draw_packed_visible_faces(&mut pass, b, *face_mask);
-                        }
-                    }
-                    pass.set_pipeline(&self.diff_red_pipeline);
-                    for (s, _, _) in &visible_sections {
-                        if let Some(b) = &s.diff_red {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                }
+                // 2c. World Compare Mismatched Blocks (depth-writing red tint)
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_diff_red_pipeline,
+                    &visible_sections,
+                    |s| s.packed_diff_red.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.diff_red_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.diff_red.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
                 // 3. Distant True-3D LOD 1/2 Opaque (LOD 0 chunks masked cleanly in fs_lod)
-                if !visible_lods.is_empty() {
-                    pass.set_pipeline(&self.lod_pipeline);
-                    for (r, _) in &visible_lods {
-                        if let Some(b) = &r.opaque {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                }
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.lod_pipeline,
+                    &visible_lods,
+                    |(r, _)| r.opaque.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 3b. World Compare Only-in-A Blocks (2-pass depth prepass + light cool gray alpha blend)
-                let has_diff_gray_a = visible_sections
-                    .iter()
-                    .any(|(s, _, _)| s.packed_diff_gray_a.is_some() || s.diff_gray_a.is_some());
-                if has_diff_gray_a {
-                    pass.set_pipeline(&self.packed_depth_only_pipeline);
-                    for (s, _, face_mask) in &visible_sections {
-                        if let Some(b) = &s.packed_diff_gray_a {
-                            draw_packed_visible_faces(&mut pass, b, *face_mask);
-                        }
-                    }
-                    pass.set_pipeline(&self.depth_only_pipeline);
-                    for (s, _, _) in &visible_sections {
-                        if let Some(b) = &s.diff_gray_a {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                    pass.set_pipeline(&self.packed_diff_gray_a_pipeline);
-                    for (s, _, face_mask) in &visible_sections {
-                        if let Some(b) = &s.packed_diff_gray_a {
-                            draw_packed_visible_faces(&mut pass, b, *face_mask);
-                        }
-                    }
-                    pass.set_pipeline(&self.diff_gray_a_pipeline);
-                    for (s, _, _) in &visible_sections {
-                        if let Some(b) = &s.diff_gray_a {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                }
+                // 3b. World Compare Only-in-A Blocks (2-pass depth prepass + alpha blend)
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_depth_only_pipeline,
+                    &visible_sections,
+                    |s| s.packed_diff_gray_a.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.depth_only_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.diff_gray_a.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_diff_gray_a_pipeline,
+                    &visible_sections,
+                    |s| s.packed_diff_gray_a.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.diff_gray_a_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.diff_gray_a.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 3c. World Compare Only-in-B Blocks (2-pass depth prepass + darker slate gray ghost blend)
-                let has_diff_gray_b = visible_sections
-                    .iter()
-                    .any(|(s, _, _)| s.packed_diff_gray_b.is_some() || s.diff_gray_b.is_some());
-                if has_diff_gray_b {
-                    pass.set_pipeline(&self.packed_depth_only_pipeline);
-                    for (s, _, face_mask) in &visible_sections {
-                        if let Some(b) = &s.packed_diff_gray_b {
-                            draw_packed_visible_faces(&mut pass, b, *face_mask);
-                        }
-                    }
-                    pass.set_pipeline(&self.depth_only_pipeline);
-                    for (s, _, _) in &visible_sections {
-                        if let Some(b) = &s.diff_gray_b {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                    pass.set_pipeline(&self.packed_diff_gray_b_pipeline);
-                    for (s, _, face_mask) in &visible_sections {
-                        if let Some(b) = &s.packed_diff_gray_b {
-                            draw_packed_visible_faces(&mut pass, b, *face_mask);
-                        }
-                    }
-                    pass.set_pipeline(&self.diff_gray_b_pipeline);
-                    for (s, _, _) in &visible_sections {
-                        if let Some(b) = &s.diff_gray_b {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                }
+                // 3c. World Compare Only-in-B Blocks (2-pass depth prepass + alpha blend)
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_depth_only_pipeline,
+                    &visible_sections,
+                    |s| s.packed_diff_gray_b.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.depth_only_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.diff_gray_b.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_diff_gray_b_pipeline,
+                    &visible_sections,
+                    |s| s.packed_diff_gray_b.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.diff_gray_b_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.diff_gray_b.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 4. Distant True-3D LOD 1/2 Translucent (water, stained glass, ice, diff ghosts)
-                if !visible_lods.is_empty() {
-                    pass.set_pipeline(&self.lod_translucent_pipeline);
-                    for (r, _) in &visible_lods {
-                        if let Some(b) = &r.translucent {
-                            pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                            pass.draw_indexed(0..b.index_count, 0, 0..1);
-                        }
-                    }
-                }
+                // 4. Distant True-3D LOD 1/2 Translucent
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.lod_translucent_pipeline,
+                    &visible_lods,
+                    |(r, _)| r.translucent.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
-                // 5a. LOD 0 Translucent (packed cube quads: stained glass, ice)
-                pass.set_pipeline(&self.packed_translucent_pipeline);
-                for (s, _, face_mask) in &visible_sections {
-                    if let Some(b) = &s.packed_translucent {
-                        draw_packed_visible_faces(&mut pass, b, *face_mask);
-                    }
-                }
-
-                // 5b. LOD 0 Translucent (non-cube: water, panes, etc.)
-                pass.set_pipeline(&self.translucent_pipeline);
-                for (s, _, _) in &visible_sections {
-                    if let Some(b) = &s.translucent {
-                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                        pass.draw_indexed(0..b.index_count, 0, 0..1);
-                    }
-                }
+                // 5a-b. LOD 0 Translucent
+                draw_packed_pass(
+                    &mut pass,
+                    &self.packed_translucent_pipeline,
+                    &visible_sections,
+                    |s| s.packed_translucent.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.translucent_pipeline,
+                    &visible_sections,
+                    |(s, _, _)| s.translucent.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
 
                 // 5c. 3D In-World Sign Text (rendered flush on sign faces, depth-tested against world)
-                if let Some(st) = &self.sign_text_mesh {
+                if let Some((buf, vert_count)) = self.sign_text_buf.buffer() {
+                    let idx_count = (vert_count / 4) * 6;
                     pass.set_pipeline(&self.sign_text_pipeline);
                     pass.set_bind_group(0, &self.sign_font_bind_group, &[]);
-                    pass.set_vertex_buffer(0, st.vbuf.slice(..));
-                    pass.draw_indexed(0..st.index_count, 0, 0..1);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw_indexed(0..idx_count, 0, 0..1);
                     pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+                    calls += 1;
+                    indices += idx_count as u64;
                 }
-            } else if !visible_lods.is_empty() {
+            } else {
                 // 2D Chunk View overhead super-regions
-                pass.set_pipeline(&self.lod_pipeline);
-                for (r, _) in &visible_lods {
-                    if let Some(b) = &r.opaque {
-                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                        pass.draw_indexed(0..b.index_count, 0, 0..1);
-                    }
-                }
+                draw_vertex_pass(
+                    &mut pass,
+                    &self.lod_pipeline,
+                    &visible_lods,
+                    |(r, _)| r.opaque.as_ref(),
+                    &mut calls,
+                    &mut indices,
+                );
             }
 
             // 6. Optional Clone/Brush Preview Mesh
-            if let (Some(pm), Some(pbg)) = (&self.preview_mesh, &preview_bind_group)
+            if let Some(pm) = &self.preview_mesh
                 && let Some(b) = &pm.translucent
             {
                 pass.set_pipeline(&self.translucent_pipeline);
-                pass.set_bind_group(0, pbg, &[]);
+                pass.set_bind_group(0, &self.preview_bind_group, &[]);
                 pass.set_vertex_buffer(0, b.vbuf.slice(..));
                 pass.draw_indexed(0..b.index_count, 0, 0..1);
+                calls += 1;
+                indices += b.index_count as u64;
             }
 
             // 7. Cached Static World Chunk Grid + Dynamic Overlays
             pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-            if self.grid_tri_buf.is_some() || ov_tri_buf.is_some() {
+            if self.grid_tri_buf.is_some() || self.ov_tri_buf.is_non_empty() {
                 pass.set_pipeline(&self.overlay_tri_pipeline);
                 if let Some((gb, cnt)) = &self.grid_tri_buf {
                     pass.set_vertex_buffer(0, gb.slice(..));
                     pass.draw(0..*cnt, 0..1);
                 }
-                if let Some(tb) = &ov_tri_buf {
+                if let Some((tb, cnt)) = self.ov_tri_buf.buffer() {
                     pass.set_vertex_buffer(0, tb.slice(..));
-                    pass.draw(0..overlays.tri_verts.len() as u32, 0..1);
+                    pass.draw(0..cnt, 0..1);
                 }
             }
-            if self.grid_line_buf.is_some() || ov_line_buf.is_some() {
+            if self.grid_line_buf.is_some() || self.ov_line_buf.is_non_empty() {
                 pass.set_pipeline(&self.overlay_line_pipeline);
                 if let Some((gb, cnt)) = &self.grid_line_buf {
                     pass.set_vertex_buffer(0, gb.slice(..));
                     pass.draw(0..*cnt, 0..1);
                 }
-                if let Some(lb) = &ov_line_buf {
+                if let Some((lb, cnt)) = self.ov_line_buf.buffer() {
                     pass.set_vertex_buffer(0, lb.slice(..));
-                    pass.draw(0..overlays.line_verts.len() as u32, 0..1);
+                    pass.draw(0..cnt, 0..1);
                 }
             }
+        }
+
+        mcedit_core::profiler::add(mcedit_core::profiler::Counter::DrawCalls, calls);
+        mcedit_core::profiler::add(mcedit_core::profiler::Counter::Triangles, indices / 3);
+    }
+}
+
+fn draw_packed_pass<'a, F>(
+    pass: &mut wgpu::RenderPass<'a>,
+    pipeline: &'a wgpu::RenderPipeline,
+    sections: &[(&'a GpuSectionMesh, f32, u8)],
+    get: F,
+    calls: &mut u64,
+    indices: &mut u64,
+) where
+    F: Fn(&'a GpuSectionMesh) -> Option<&'a GpuPackedBucket>,
+{
+    let mut pipeline_bound = false;
+    for &(s, _, face_mask) in sections {
+        if let Some(b) = get(s) {
+            if !pipeline_bound {
+                pass.set_pipeline(pipeline);
+                pipeline_bound = true;
+            }
+            let (c, idx) = draw_packed_visible_faces(pass, b, face_mask);
+            *calls += c;
+            *indices += idx;
+        }
+    }
+}
+
+fn draw_vertex_pass<'a, T, F>(
+    pass: &mut wgpu::RenderPass<'a>,
+    pipeline: &'a wgpu::RenderPipeline,
+    items: &[T],
+    get: F,
+    calls: &mut u64,
+    indices: &mut u64,
+) where
+    F: Fn(&T) -> Option<&'a GpuBucket>,
+{
+    let mut pipeline_bound = false;
+    for item in items {
+        if let Some(b) = get(item) {
+            if !pipeline_bound {
+                pass.set_pipeline(pipeline);
+                pipeline_bound = true;
+            }
+            pass.set_vertex_buffer(0, b.vbuf.slice(..));
+            pass.draw_indexed(0..b.index_count, 0, 0..1);
+            *calls += 1;
+            *indices += b.index_count as u64;
         }
     }
 }
@@ -2576,199 +1656,27 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn create_backdrop_blur_resources(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    format: wgpu::TextureFormat,
-    width: u32,
-    height: u32,
-) -> BackdropBlurResources {
-    let qw = (width / 4).max(1);
-    let qh = (height / 4).max(1);
-
-    let capture_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("backdrop_capture_tex"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let capture_view = capture_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-    let make_quarter_tex = |label: &str| {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: qw,
-                height: qh,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        tex.create_view(&wgpu::TextureViewDescriptor::default())
-    };
-    let ping_view = make_quarter_tex("backdrop_blur_ping");
-    let pong_view = make_quarter_tex("backdrop_blur_pong");
-
-    let h_u = BlurUniform {
-        step_uv: [1.0 / (qw as f32), 0.0, 0.0, 0.0],
-    };
-    let v_u = BlurUniform {
-        step_uv: [0.0, 1.0 / (qh as f32), 0.0, 0.0],
-    };
-    let h_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("blur_h_uniform"),
-        contents: bytemuck::bytes_of(&h_u),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("blur_v_uniform"),
-        contents: bytemuck::bytes_of(&v_u),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-
-    let make_bg = |label: &str, ubuf: &wgpu::Buffer, view: &wgpu::TextureView| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
-    };
-
-    let h_bind_group = make_bg("blur_h_bg", &h_buf, &capture_view);
-    let v_bind_group = make_bg("blur_v_bg", &v_buf, &ping_view);
-    let blit_bind_group = make_bg("blur_blit_bg", &h_buf, &pong_view);
-
-    BackdropBlurResources {
-        capture_tex,
-        ping_view,
-        pong_view,
-        h_bind_group,
-        v_bind_group,
-        blit_bind_group,
-        quarter_size: (qw, qh),
-    }
-}
-
-fn make_blur_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    fs_entry: &str,
-    surface_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fs_entry),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fs_entry),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn make_terrain_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    vs_entry: &str,
-    fs_entry: &str,
     surface_format: wgpu::TextureFormat,
-    v_layout: Option<&wgpu::VertexBufferLayout<'_>>,
-    depth_write: bool,
-    cull_mode: Option<wgpu::Face>,
-    blend: Option<wgpu::BlendState>,
-    bias: wgpu::DepthBiasState,
+    v_layout: &wgpu::VertexBufferLayout<'_>,
+    desc: &TerrainPipelineDesc<'_>,
 ) -> wgpu::RenderPipeline {
-    make_terrain_pipeline_ext(
-        device,
-        layout,
-        shader,
-        vs_entry,
-        fs_entry,
-        surface_format,
-        v_layout,
-        depth_write,
-        wgpu::CompareFunction::Less,
-        cull_mode,
-        blend,
-        wgpu::ColorWrites::ALL,
-        bias,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_terrain_pipeline_ext(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    vs_entry: &str,
-    fs_entry: &str,
-    surface_format: wgpu::TextureFormat,
-    v_layout: Option<&wgpu::VertexBufferLayout<'_>>,
-    depth_write: bool,
-    depth_compare: wgpu::CompareFunction,
-    cull_mode: Option<wgpu::Face>,
-    blend: Option<wgpu::BlendState>,
-    write_mask: wgpu::ColorWrites,
-    bias: wgpu::DepthBiasState,
-) -> wgpu::RenderPipeline {
-    let buffers: [Option<wgpu::VertexBufferLayout<'_>>; 1] = [v_layout.cloned()];
-    let buffer_slice: &[Option<wgpu::VertexBufferLayout<'_>>] = if v_layout.is_some() {
-        &buffers
+    let vs_entry = if desc.packed {
+        "vs_packed_quad"
     } else {
+        "vs_main"
+    };
+    let buffers: [Option<wgpu::VertexBufferLayout<'_>>; 1] = [Some(v_layout.clone())];
+    let buffer_slice: &[Option<wgpu::VertexBufferLayout<'_>>] = if desc.packed {
         &[]
+    } else {
+        &buffers
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fs_entry),
+        label: Some(desc.fs_entry),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -2778,26 +1686,26 @@ fn make_terrain_pipeline_ext(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(fs_entry),
+            entry_point: Some(desc.fs_entry),
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend,
-                write_mask,
+                blend: desc.blend,
+                write_mask: desc.write_mask,
             })],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode,
+            cull_mode: desc.cull_mode,
             front_face: wgpu::FrontFace::Ccw,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
+            depth_write_enabled: Some(desc.depth_write),
+            depth_compare: Some(desc.depth_compare),
             stencil: Default::default(),
-            bias,
+            bias: desc.bias,
         }),
         multisample: Default::default(),
         multiview_mask: None,

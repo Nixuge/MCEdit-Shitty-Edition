@@ -30,18 +30,19 @@ pub use chunk::{BiomeStorage, Chunk};
 pub use compare::{CompareConfig, CompareViewMode, DiffKind, classify_block_diff, is_effective_air};
 pub use format::{
     FormatError, FormatResult, LodChunkSurface, LodChunkVoxels, RepairReport, SchematicFormat,
-    WorldFormat, lod_non_opaque_priority, tinted_map_color,
+    WorldFormat, lod_non_opaque_priority, tinted_map_color, vote_lod_subcube,
 };
 pub use lighting::LightingEngine;
-pub use math::{BlockPos, BoundingBox, ChunkPos, Face};
+pub use math::{BoundingBox, ChunkPos, Face};
 pub use ops::{
-    AnalysisResult, CopyOptions, FlatlandLayer, analyze_box, copy_from_format_in_box,
-    create_flatland_chunk, default_flatland_layers, delete_entities_in_box,
-    delete_tile_ticks_in_box, extract_volume, fill_blocks, paste_volume,
+    AnalysisResult, CopyFromFormatOptions, CopyOptions, FlatlandLayer, analyze_box,
+    copy_from_format_in_box, create_flatland_chunk, default_flatland_layers,
+    delete_entities_in_box, delete_tile_ticks_in_box, extract_volume, fill_blocks, paste_volume,
+    read_nbt_pos3,
 };
 pub use rotation::{TransformOp, transform_block_state, transform_volume};
 pub use section::ChunkSection;
-pub use undo::{EditTransaction, UndoEntry, UndoKind, UndoStack};
+pub use undo::{EditTransaction, UndoAction, UndoEntry, UndoKind, UndoStack};
 pub use world::{DimensionId, PlayerData, SchematicVolume, World, WorldMetadata};
 
 #[cfg(test)]
@@ -50,9 +51,15 @@ mod tests {
 
     #[test]
     fn negative_coord_chunk_division() {
-        let p = BlockPos::new(-1, 64, -17);
-        assert_eq!(p.chunk_pos(), ChunkPos::new(-1, -2));
-        assert_eq!(p.local_in_section(), (15, 0, 15));
+        let p = glam::IVec3::new(-1, 64, -17);
+        assert_eq!(
+            ChunkPos::new(p.x.div_euclid(16), p.z.div_euclid(16)),
+            ChunkPos::new(-1, -2)
+        );
+        assert_eq!(
+            (p.x.rem_euclid(16), p.y.rem_euclid(16), p.z.rem_euclid(16)),
+            (15, 0, 15)
+        );
 
         let c = ChunkPos::new(-1, -33);
         assert_eq!(c.region_pos(), (-1, -2));

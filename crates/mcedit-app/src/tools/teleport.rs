@@ -1,12 +1,16 @@
 use crate::editor::EditorState;
 use egui::Ui;
 use glam::{IVec3, Vec3};
-use mcedit_core::ChunkPos;
+use mcedit_core::{ChunkPos, DimensionId};
 
 pub struct TeleportToolState {
     pub target_pos: IVec3,
     pub target_chunk: ChunkPos,
     pub initialized_for_world: bool,
+    cached_nearest_key: Option<(DimensionId, ChunkPos, usize)>,
+    cached_nearest_chunk: Option<ChunkPos>,
+    cached_regions_key: Option<(DimensionId, usize)>,
+    cached_regions: Vec<(i32, i32)>,
 }
 
 impl Default for TeleportToolState {
@@ -15,6 +19,10 @@ impl Default for TeleportToolState {
             target_pos: IVec3::new(0, 80, 0),
             target_chunk: ChunkPos::new(0, 0),
             initialized_for_world: false,
+            cached_nearest_key: None,
+            cached_nearest_chunk: None,
+            cached_regions_key: None,
+            cached_regions: Vec::new(),
         }
     }
 }
@@ -103,6 +111,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
         editor.set_toast(format!("Teleported to chunk ({cx}, {cz}) -> ({bx}, {by:.0}, {bz})."));
     }
 
+    let cam_cp = editor.camera_chunk_pos();
     let Some(world) = &editor.world else {
         return;
     };
@@ -120,26 +129,32 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
         })
         .collect();
 
-    let cam_cp = ChunkPos::new(
-        (editor.camera.pos.x / 16.0).floor() as i32,
-        (editor.camera.pos.z / 16.0).floor() as i32,
-    );
-    let nearest_chunk = world
-        .known_chunks
-        .get(&dim)
-        .and_then(|set| {
+    let chunk_count = world.known_chunks.get(&dim).map_or(0, |s| s.len());
+    let nearest_key = (dim, cam_cp, chunk_count);
+    if editor.teleport.cached_nearest_key != Some(nearest_key) {
+        editor.teleport.cached_nearest_key = Some(nearest_key);
+        editor.teleport.cached_nearest_chunk = world.known_chunks.get(&dim).and_then(|set| {
             set.iter().copied().min_by_key(|cp| {
                 let dx = (cp.cx() - cam_cp.cx()) as i64;
                 let dz = (cp.cz() - cam_cp.cz()) as i64;
                 dx * dx + dz * dz
             })
         });
-    let mut regions: Vec<(i32, i32)> = world
-        .known_regions
-        .get(&dim)
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default();
-    regions.sort_unstable();
+    }
+    let nearest_chunk = editor.teleport.cached_nearest_chunk;
+
+    let region_count = world.known_regions.get(&dim).map_or(0, |s| s.len());
+    let regions_key = (dim, region_count);
+    if editor.teleport.cached_regions_key != Some(regions_key) {
+        editor.teleport.cached_regions_key = Some(regions_key);
+        let mut regs: Vec<(i32, i32)> = world
+            .known_regions
+            .get(&dim)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        regs.sort_unstable();
+        editor.teleport.cached_regions = regs;
+    }
 
     ui.separator();
     ui.strong("Quick Locations");
@@ -197,14 +212,18 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
         }
     }
 
-    if !regions.is_empty() {
+    if !editor.teleport.cached_regions.is_empty() {
         ui.separator();
-        ui.strong(format!("Regions in Dimension ({})", regions.len()));
+        ui.strong(format!(
+            "Regions in Dimension ({})",
+            editor.teleport.cached_regions.len()
+        ));
+        let mut clicked_region: Option<(i32, i32)> = None;
         egui::ScrollArea::vertical()
             .id_salt("teleport_regions_scroll")
             .max_height(180.0)
             .show(ui, |ui| {
-                for (rx, rz) in regions {
+                for &(rx, rz) in &editor.teleport.cached_regions {
                     let center_x = rx * 512 + 256;
                     let center_z = rz * 512 + 256;
                     if ui
@@ -213,13 +232,18 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
                         ))
                         .clicked()
                     {
-                        let by = editor.camera.pos.y.clamp(96.0, (max_y + 16) as f32);
-                        editor.teleport_camera_to(Vec3::new(center_x as f32, by, center_z as f32));
-                        editor.set_toast(format!(
-                            "Teleported to region r.{rx}.{rz}.mca ({center_x}, {by:.0}, {center_z})."
-                        ));
+                        clicked_region = Some((rx, rz));
                     }
                 }
             });
+        if let Some((rx, rz)) = clicked_region {
+            let center_x = rx * 512 + 256;
+            let center_z = rz * 512 + 256;
+            let by = editor.camera.pos.y.clamp(96.0, (max_y + 16) as f32);
+            editor.teleport_camera_to(Vec3::new(center_x as f32, by, center_z as f32));
+            editor.set_toast(format!(
+                "Teleported to region r.{rx}.{rz}.mca ({center_x}, {by:.0}, {center_z})."
+            ));
+        }
     }
 }

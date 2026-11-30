@@ -96,7 +96,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
     ui.separator();
 
     let filter = editor.nbt.filter_text.trim().to_lowercase();
-    let mut clipboard = editor.nbt.clipboard_tag.clone();
+    let mut clipboard = editor.nbt.clipboard_tag.take();
     let mut mutated = false;
     let new_key = editor.nbt.new_key.clone();
     let new_tid = editor.nbt.new_tag_type;
@@ -142,7 +142,10 @@ fn apply_nbt_changes(editor: &mut EditorState) {
                 w.undo_stack.push(UndoEntry {
                     label: "Edit level.dat NBT".to_string(),
                     dirty_box: None,
-                    kind: UndoKind::Metadata { before, after },
+                    kind: UndoKind::Metadata {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
                 });
                 editor.nbt.dirty = false;
                 editor.set_toast("Applied level.dat NBT changes.");
@@ -236,7 +239,7 @@ fn draw_compound_children(
         match tag {
             NbtTag::Compound(sub) => {
                 egui::CollapsingHeader::new(format!("{} ({{ {} }})", key, sub.len()))
-                    .id_salt(format!("comp_{key}"))
+                    .id_salt(("comp", &key))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.small_button("Copy").clicked() {
@@ -252,7 +255,7 @@ fn draw_compound_children(
             }
             NbtTag::List(list) => {
                 egui::CollapsingHeader::new(format!("{} ([ {} ])", key, list.len()))
-                    .id_salt(format!("list_{key}"))
+                    .id_salt(("list", &key))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.small_button("Copy").clicked() {
@@ -309,7 +312,7 @@ fn draw_list_children(
         match item {
             NbtTag::Compound(sub) => {
                 egui::CollapsingHeader::new(format!("[{idx}] ({{ {} }})", sub.len()))
-                    .id_salt(format!("lcomp_{idx}"))
+                    .id_salt(("lcomp", idx))
                     .show(ui, |ui| {
                         if ui.small_button("Remove Item").clicked() {
                             remove_idx = Some(idx);
@@ -320,7 +323,7 @@ fn draw_list_children(
             }
             NbtTag::List(sub_list) => {
                 egui::CollapsingHeader::new(format!("[{idx}] ([ {} ])", sub_list.len()))
-                    .id_salt(format!("llist_{idx}"))
+                    .id_salt(("llist", idx))
                     .show(ui, |ui| {
                         mutated |= draw_list_children(
                             ui, sub_list, filter, new_key, new_tid, clipboard,

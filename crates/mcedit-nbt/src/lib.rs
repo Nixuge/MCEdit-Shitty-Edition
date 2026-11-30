@@ -4,7 +4,7 @@ pub mod value;
 
 pub use error::{NbtError, Result};
 pub use io::{
-    decompress_auto, read_nbt, read_nbt_file, read_nbt_filtered, write_nbt, write_nbt_file,
+    read_nbt, read_nbt_file, read_nbt_filtered, write_nbt, write_nbt_file,
 };
 pub use value::{Compression, Endianness, NbtCompound, NbtList, NbtTag, tag_id, tag_type_name};
 

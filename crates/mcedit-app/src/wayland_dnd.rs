@@ -718,7 +718,7 @@ extern "C" fn on_data_selection(data: *mut c_void, _dev: *mut wl_proxy, offer: *
     }
 }
 
-pub fn parse_first_file_uri(uri_list: &str) -> Option<PathBuf> {
+fn parse_first_file_uri(uri_list: &str) -> Option<PathBuf> {
     for raw_line in uri_list.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {

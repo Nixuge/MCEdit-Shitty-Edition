@@ -1,9 +1,17 @@
 use crate::editor::EditorState;
+use crate::ui::truncate_chars;
+use crate::ui::world_labels::WorldLabelsCache;
 use egui::Ui;
 use mcedit_render::WorldRenderer;
 use std::time::Duration;
 
-pub fn draw(ui: &mut Ui, editor: &EditorState, renderer: &WorldRenderer, fps: f32) {
+pub fn draw(
+    ui: &mut Ui,
+    editor: &EditorState,
+    renderer: &WorldRenderer,
+    labels_cache: &mut WorldLabelsCache,
+    fps: f32,
+) {
     egui::Panel::bottom("status_bar")
         .exact_size(24.0)
         .show(ui, |ui| {
@@ -15,19 +23,19 @@ pub fn draw(ui: &mut Ui, editor: &EditorState, renderer: &WorldRenderer, fps: f3
                 if let Some(hit) = editor.hover_hit {
                     let bp = hit.block_pos;
                     ui.label(format!("Cursor: ({}, {}, {})", bp.x, bp.y, bp.z));
-                    if let Some(cmds) = crate::ui::world_labels::hovered_sign_commands(editor) {
+                    if let Some(cmds) = labels_cache.hovered_sign_commands(editor) {
                         ui.separator();
-                        let summary: Vec<String> = cmds
-                            .iter()
-                            .map(|c| c.formatted_value())
-                            .collect();
-                        let mut joined = summary.join(" | ");
-                        if joined.chars().count() > 96 {
-                            joined = joined.chars().take(95).collect::<String>() + "…";
+                        let mut joined = String::new();
+                        for (i, c) in cmds.iter().enumerate() {
+                            if i > 0 {
+                                joined.push_str(" | ");
+                            }
+                            joined.push_str(&c.formatted_value());
                         }
+                        let shown = truncate_chars(&joined, 96);
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 200, 95),
-                            format!("Sign Cmd: {joined}"),
+                            format!("Sign Cmd: {shown}"),
                         );
                     }
                     if editor.compare.is_active()
@@ -36,12 +44,12 @@ pub fn draw(ui: &mut Ui, editor: &EditorState, renderer: &WorldRenderer, fps: f3
                     {
                         ui.separator();
                         let reg = editor.registry.read();
-                        let short = |id: mcedit_core::BlockStateId| -> String {
+                        let short = |id: mcedit_core::BlockStateId| -> &str {
                             if id == mcedit_core::BlockStateId::AIR {
-                                "air".to_string()
+                                "air"
                             } else {
                                 let s = &reg.get_state(id).name;
-                                s.strip_prefix("minecraft:").unwrap_or(s).to_string()
+                                s.strip_prefix("minecraft:").unwrap_or(s)
                             }
                         };
                         match kind {

@@ -1,10 +1,9 @@
 use crate::atlas::{LodColorTable, TextureAtlas, should_tint_face};
 use bytemuck::{Pod, Zeroable};
 use mcedit_core::{
-    BlockMeta, BlockRegistry, BlockShape, BlockStateId, Chunk, ChunkSection, Face, LodChunkSurface,
-    LodChunkVoxels, SchematicVolume,
+    BlockMeta, BlockRegistry, BlockShape, BlockState, BlockStateId, Chunk, ChunkSection, Face,
+    LodChunkSurface, LodChunkVoxels, SchematicVolume,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[repr(C)]
@@ -575,16 +574,7 @@ pub(crate) fn mesh_section_into(
                         grid[cell_idx] = GreedyCubeFace::default();
                         continue;
                     }
-                    let is_cube_shape = opts.rough_graphics
-                        || matches!(
-                            meta.shape,
-                            BlockShape::Cube
-                                | BlockShape::Leaves
-                                | BlockShape::Glass
-                                | BlockShape::Chest
-                                | BlockShape::Liquid
-                        );
-                    if !is_cube_shape {
+                    if !is_cube_shape(meta.shape, opts.rough_graphics) {
                         has_non_cube = true;
                         grid[cell_idx] = GreedyCubeFace::default();
                         continue;
@@ -745,53 +735,26 @@ pub(crate) fn mesh_section_into(
                         }
                     } else {
                         let top_trim = if cell.bucket_kind == 5 { 0.125f32 } else { 0.0f32 };
-                        let (min, max) = match face {
-                            Face::East | Face::West => (
-                                [
-                                    cx_off + slice as f32,
-                                    (base_y + v0 as i32) as f32,
-                                    cz_off + u0 as f32,
-                                ],
-                                [
-                                    cx_off + (slice + 1) as f32,
-                                    (base_y + (v0 + dv) as i32) as f32 - top_trim,
-                                    cz_off + (u0 + du) as f32,
-                                ],
-                            ),
-                            Face::Up | Face::Down => (
-                                [
-                                    cx_off + u0 as f32,
-                                    (base_y + slice as i32) as f32,
-                                    cz_off + v0 as f32,
-                                ],
-                                [
-                                    cx_off + (u0 + du) as f32,
-                                    (base_y + (slice + 1) as i32) as f32 - top_trim,
-                                    cz_off + (v0 + dv) as f32,
-                                ],
-                            ),
-                            Face::South | Face::North => (
-                                [
-                                    cx_off + u0 as f32,
-                                    (base_y + v0 as i32) as f32,
-                                    cz_off + slice as f32,
-                                ],
-                                [
-                                    cx_off + (u0 + du) as f32,
-                                    (base_y + (v0 + dv) as i32) as f32 - top_trim,
-                                    cz_off + (slice + 1) as f32,
-                                ],
-                            ),
-                        };
-
-                        let uv = TextureAtlas::tiled_uv(cell.tile, du, dv);
-                        let corners = unit_face_corners(face, min, max);
                         let bucket = match cell.bucket_kind {
                             2 => &mut out.alpha_cutout,
                             3..=5 => &mut out.translucent,
                             _ => &mut out.opaque,
                         };
-                        bucket.push_quad(corners, uv, cell.color);
+                        push_unpacked_greedy_face(
+                            bucket,
+                            face,
+                            [cx_off, base_y as f32, cz_off],
+                            GreedySliceQuad {
+                                slice,
+                                u0,
+                                v0,
+                                du,
+                                dv,
+                                top_trim,
+                            },
+                            cell.tile,
+                            cell.color,
+                        );
                     }
                     u0 += du;
                 }
@@ -803,7 +766,9 @@ pub(crate) fn mesh_section_into(
         return;
     }
 
-    // 2. Non-cube block shapes (Liquids, Slabs, Stairs, Plants, Torches, Fences, etc.)
+    // 2. Non-cube block shapes (Slabs, Stairs, Plants, Torches, Fences, Doors, Signs, etc.)
+    let chunk_wx0 = snap.center.pos.cx() * 16;
+    let chunk_wz0 = snap.center.pos.cz() * 16;
     for ly in 0..16 {
         let wy = base_y + ly as i32;
         for lz in 0..16 {
@@ -813,7 +778,8 @@ pub(crate) fn mesh_section_into(
                     continue;
                 }
                 let meta = reg.get_meta(id);
-                if meta.is_air {
+                if meta.is_air || is_cube_shape(meta.shape, false) || meta.shape == BlockShape::Air
+                {
                     continue;
                 }
                 // Beyond 16 chunks (>256 blocks), sub-pixel decorative foliage/fixtures are
@@ -838,431 +804,413 @@ pub(crate) fn mesh_section_into(
                 {
                     continue;
                 }
+                let fence_mask = if matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
+                {
+                    let mut mask = 0u8;
+                    for (bit, &(dx, dz)) in FENCE_DIRS.iter().enumerate() {
+                        let nb = snap.get_block(lx as i32 + dx, wy, lz as i32 + dz);
+                        if connects_to_fence(reg.get_meta(nb)) {
+                            mask |= 1u8 << bit;
+                        }
+                    }
+                    mask
+                } else {
+                    0
+                };
+                let light = snap.get_light(lx as i32, wy, lz as i32);
                 let state = reg.get_state(id);
-                let bx = cx_off + lx as f32;
-                let by = wy as f32;
-                let bz = cz_off + lz as f32;
-
-                match meta.shape {
-                    BlockShape::Cube
-                    | BlockShape::Leaves
-                    | BlockShape::Glass
-                    | BlockShape::Chest
-                    | BlockShape::Liquid => {}
-                    BlockShape::Slab => {
-                        let is_top = state.properties.get("half").is_some_and(|v| v == "top")
-                            || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
-                        let (y0, y1) = if is_top { (0.5, 1.0) } else { (0.0, 0.5) };
-                        let bucket = out.bucket_for(meta, opts.fast_leaves);
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by + y0, bz],
-                            [bx + 1.0, by + y1, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Stairs => {
-                        let is_top = state.properties.get("half").is_some_and(|v| v == "top")
-                            || meta.legacy_id.is_some_and(|(_, d)| (d & 4) != 0);
-                        let facing = state
-                            .properties
-                            .get("facing")
-                            .map(|s| s.as_str())
-                            .unwrap_or("north");
-                        let bucket = out.bucket_for(meta, opts.fast_leaves);
-                        let (base_y0, base_y1, step_y0, step_y1) = if is_top {
-                            (0.5, 1.0, 0.0, 0.5)
-                        } else {
-                            (0.0, 0.5, 0.5, 1.0)
-                        };
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by + base_y0, bz],
-                            [bx + 1.0, by + base_y1, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                        let (sx0, sz0, sx1, sz1) = match facing {
-                            "east" => (0.5, 0.0, 1.0, 1.0),
-                            "west" => (0.0, 0.0, 0.5, 1.0),
-                            "south" => (0.0, 0.5, 1.0, 1.0),
-                            _ => (0.0, 0.0, 1.0, 0.5),
-                        };
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + sx0, by + step_y0, bz + sz0],
-                            [bx + sx1, by + step_y1, bz + sz1],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::CrossPlant => {
-                        let light = snap.get_light(lx as i32, wy, lz as i32);
-                        let col = shaded_color(meta, Face::Up, light, 255);
-                        let uv = TextureAtlas::tile_uv(meta.face_tiles[0]);
-                        let bucket = &mut out.alpha_cutout;
-                        bucket.push_quad(
-                            [
-                                [bx + 0.15, by + 1.0, bz + 0.15],
-                                [bx + 0.85, by + 1.0, bz + 0.85],
-                                [bx + 0.85, by, bz + 0.85],
-                                [bx + 0.15, by, bz + 0.15],
-                            ],
-                            uv,
-                            col,
-                        );
-                        bucket.push_quad(
-                            [
-                                [bx + 0.85, by + 1.0, bz + 0.15],
-                                [bx + 0.15, by + 1.0, bz + 0.85],
-                                [bx + 0.15, by, bz + 0.85],
-                                [bx + 0.85, by, bz + 0.15],
-                            ],
-                            uv,
-                            col,
-                        );
-                    }
-                    BlockShape::Torch => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.4375, by, bz + 0.4375],
-                            [bx + 0.5625, by + 0.625, bz + 0.5625],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Fence | BlockShape::FenceGate => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.375, by, bz + 0.375],
-                            [bx + 0.625, by + 1.0, bz + 0.625],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                        // Connect horizontally to non-air opaque/fence neighbors
-                        for (dx, dz, min_x, min_z, max_x, max_z) in [
-                            (1, 0, 0.625, 0.4375, 1.0, 0.5625),
-                            (-1, 0, 0.0, 0.4375, 0.375, 0.5625),
-                            (0, 1, 0.4375, 0.625, 0.5625, 1.0),
-                            (0, -1, 0.4375, 0.0, 0.5625, 0.375),
-                        ] {
-                            let nb = snap.get_block(lx as i32 + dx, wy, lz as i32 + dz);
-                            let nm = reg.get_meta(nb);
-                            if nm.is_full_opaque_cube
-                                || matches!(nm.shape, BlockShape::Fence | BlockShape::FenceGate)
-                            {
-                                emit_box_all_faces(
-                                    snap,
-                                    lx as i32,
-                                    wy,
-                                    lz as i32,
-                                    [bx + min_x, by + 0.375, bz + min_z],
-                                    [bx + max_x, by + 0.9375, bz + max_z],
-                                    meta,
-                                    bucket,
-                                    255,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    BlockShape::Pane => {
-                        let bucket = out.bucket_for(meta, opts.fast_leaves);
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.4375, by, bz],
-                            [bx + 0.5625, by + 1.0, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Door => {
-                        let facing = state
-                            .properties
-                            .get("facing")
-                            .map(|s| s.as_str())
-                            .unwrap_or("north");
-                        let (x0, z0, x1, z1) = match facing {
-                            "east" => (0.0, 0.0, 0.1875, 1.0),
-                            "west" => (0.8125, 0.0, 1.0, 1.0),
-                            "south" => (0.0, 0.0, 1.0, 0.1875),
-                            _ => (0.0, 0.8125, 1.0, 1.0),
-                        };
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + x0, by, bz + z0],
-                            [bx + x1, by + 1.0, bz + z1],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Trapdoor => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 0.1875, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::SnowLayer => {
-                        let layers = meta
-                            .legacy_id
-                            .map(|(_, d)| ((d & 7) + 1) as f32 / 8.0)
-                            .unwrap_or(0.125);
-                        let bucket = &mut out.opaque;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + layers, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Carpet
-                    | BlockShape::Rail
-                    | BlockShape::Redstone
-                    | BlockShape::PressurePlate => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 0.0625, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Bed => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 0.5625, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Cactus => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.0625, by, bz + 0.0625],
-                            [bx + 0.9375, by + 1.0, bz + 0.9375],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Cake => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.0625, by, bz + 0.0625],
-                            [bx + 0.9375, by + 0.5, bz + 0.9375],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::EnchantTable | BlockShape::EndPortalFrame => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 0.75, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Ladder | BlockShape::Vine => {
-                        let facing = state
-                            .properties
-                            .get("facing")
-                            .map(|s| s.as_str())
-                            .unwrap_or("north");
-                        let (x0, z0, x1, z1) = match facing {
-                            "east" => (0.0, 0.0, 0.0625, 1.0),
-                            "west" => (0.9375, 0.0, 1.0, 1.0),
-                            "south" => (0.0, 0.0, 1.0, 0.0625),
-                            _ => (0.0, 0.9375, 1.0, 1.0),
-                        };
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + x0, by, bz + z0],
-                            [bx + x1, by + 1.0, bz + z1],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::WallSign | BlockShape::SignPost => {
-                        let placement = crate::sign_text::SignPlacement::from_block(
-                            glam::IVec3::new(
-                                snap.center.pos.cx() * 16 + lx as i32,
-                                wy,
-                                snap.center.pos.cz() * 16 + lz as i32,
-                            ),
-                            state,
-                            meta,
-                        );
-                        let bucket = &mut out.opaque;
-                        let light = snap.get_light(lx as i32, wy, lz as i32).max(10);
-                        let board_col = shaded_color(meta, Face::Up, light, 255);
-                        let uv = TextureAtlas::tile_uv(meta.face_tiles[Face::North.index()]);
-                        placement.emit_board_box(bucket, uv, board_col);
-                        if !placement.is_wall && !placement.is_hanging {
-                            emit_box_all_faces(
-                                snap,
-                                lx as i32,
-                                wy,
-                                lz as i32,
-                                [bx + 0.46, by, bz + 0.46],
-                                [bx + 0.54, by + 0.58, bz + 0.54],
-                                meta,
-                                bucket,
-                                255,
-                                None,
-                            );
-                        }
-                    }
-                    BlockShape::Button | BlockShape::Lever => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx + 0.35, by, bz + 0.35],
-                            [bx + 0.65, by + 0.6, bz + 0.65],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::PistonBody | BlockShape::PistonHead => {
-                        let bucket = &mut out.alpha_cutout;
-                        emit_box_all_faces(
-                            snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
-                            [bx, by, bz],
-                            [bx + 1.0, by + 1.0, bz + 1.0],
-                            meta,
-                            bucket,
-                            255,
-                            None,
-                        );
-                    }
-                    BlockShape::Air => {}
-                }
+                let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);
+                let bucket = non_cube_bucket(out, meta, opts.fast_leaves);
+                emit_non_cube_shape(world_pos, light, state, meta, bucket, fence_mask);
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn is_cube_shape(shape: BlockShape, rough_graphics: bool) -> bool {
+    rough_graphics
+        || matches!(
+            shape,
+            BlockShape::Cube
+                | BlockShape::Leaves
+                | BlockShape::Glass
+                | BlockShape::Chest
+                | BlockShape::Liquid
+        )
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct GreedySliceQuad {
+    pub slice: usize,
+    pub u0: usize,
+    pub v0: usize,
+    pub du: usize,
+    pub dv: usize,
+    pub top_trim: f32,
+}
+
+#[inline]
+pub(crate) fn push_unpacked_greedy_face(
+    bucket: &mut MeshBucket,
+    face: Face,
+    origin: [f32; 3],
+    quad: GreedySliceQuad,
+    tile: [u8; 2],
+    color: [u8; 4],
+) {
+    let [cx_off, base_y, cz_off] = origin;
+    let GreedySliceQuad {
+        slice,
+        u0,
+        v0,
+        du,
+        dv,
+        top_trim,
+    } = quad;
+    let (min, max) = match face {
+        Face::East | Face::West => (
+            [cx_off + slice as f32, base_y + v0 as f32, cz_off + u0 as f32],
+            [
+                cx_off + (slice + 1) as f32,
+                base_y + (v0 + dv) as f32 - top_trim,
+                cz_off + (u0 + du) as f32,
+            ],
+        ),
+        Face::Up | Face::Down => (
+            [cx_off + u0 as f32, base_y + slice as f32, cz_off + v0 as f32],
+            [
+                cx_off + (u0 + du) as f32,
+                base_y + (slice + 1) as f32 - top_trim,
+                cz_off + (v0 + dv) as f32,
+            ],
+        ),
+        Face::South | Face::North => (
+            [cx_off + u0 as f32, base_y + v0 as f32, cz_off + slice as f32],
+            [
+                cx_off + (u0 + du) as f32,
+                base_y + (v0 + dv) as f32 - top_trim,
+                cz_off + (slice + 1) as f32,
+            ],
+        ),
+    };
+    let uv = TextureAtlas::tiled_uv(tile, du, dv);
+    let corners = unit_face_corners(face, min, max);
+    bucket.push_quad(corners, uv, color);
+}
+
+pub(crate) const FENCE_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+#[inline]
+pub(crate) fn connects_to_fence(meta: &BlockMeta) -> bool {
+    meta.is_full_opaque_cube || matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
+}
+
+#[inline]
+pub(crate) fn non_cube_bucket<'a>(
+    out: &'a mut SectionMeshData,
+    meta: &BlockMeta,
+    fast_leaves: bool,
+) -> &'a mut MeshBucket {
+    match meta.shape {
+        BlockShape::Slab | BlockShape::Stairs | BlockShape::Pane => {
+            out.bucket_for(meta, fast_leaves)
+        }
+        BlockShape::SnowLayer | BlockShape::WallSign | BlockShape::SignPost => &mut out.opaque,
+        _ => &mut out.alpha_cutout,
+    }
+}
+
+pub(crate) fn emit_non_cube_shape(
+    world_pos: glam::IVec3,
+    light: u8,
+    state: &BlockState,
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+    fence_connect_mask: u8,
+) {
+    let bx = world_pos.x as f32;
+    let by = world_pos.y as f32;
+    let bz = world_pos.z as f32;
+
+    match meta.shape {
+        BlockShape::Cube
+        | BlockShape::Leaves
+        | BlockShape::Glass
+        | BlockShape::Chest
+        | BlockShape::Liquid
+        | BlockShape::Air => {}
+        BlockShape::Slab => {
+            let is_top = state.properties.get("half").is_some_and(|v| v == "top")
+                || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
+            let (y0, y1) = if is_top { (0.5, 1.0) } else { (0.0, 0.5) };
+            emit_box_all_faces(
+                light,
+                [bx, by + y0, bz],
+                [bx + 1.0, by + y1, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Stairs => {
+            let is_top = state.properties.get("half").is_some_and(|v| v == "top")
+                || meta.legacy_id.is_some_and(|(_, d)| (d & 4) != 0);
+            let facing = state
+                .properties
+                .get("facing")
+                .map(|s| s.as_str())
+                .unwrap_or("north");
+            let (base_y0, base_y1, step_y0, step_y1) = if is_top {
+                (0.5, 1.0, 0.0, 0.5)
+            } else {
+                (0.0, 0.5, 0.5, 1.0)
+            };
+            emit_box_all_faces(
+                light,
+                [bx, by + base_y0, bz],
+                [bx + 1.0, by + base_y1, bz + 1.0],
+                meta,
+                bucket,
+            );
+            let (sx0, sz0, sx1, sz1) = match facing {
+                "east" => (0.5, 0.0, 1.0, 1.0),
+                "west" => (0.0, 0.0, 0.5, 1.0),
+                "south" => (0.0, 0.5, 1.0, 1.0),
+                _ => (0.0, 0.0, 1.0, 0.5),
+            };
+            emit_box_all_faces(
+                light,
+                [bx + sx0, by + step_y0, bz + sz0],
+                [bx + sx1, by + step_y1, bz + sz1],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::CrossPlant => {
+            let col = shaded_color(meta, Face::Up, light, 255);
+            let uv = TextureAtlas::tile_uv(meta.face_tiles[0]);
+            bucket.push_quad(
+                [
+                    [bx + 0.15, by + 1.0, bz + 0.15],
+                    [bx + 0.85, by + 1.0, bz + 0.85],
+                    [bx + 0.85, by, bz + 0.85],
+                    [bx + 0.15, by, bz + 0.15],
+                ],
+                uv,
+                col,
+            );
+            bucket.push_quad(
+                [
+                    [bx + 0.85, by + 1.0, bz + 0.15],
+                    [bx + 0.15, by + 1.0, bz + 0.85],
+                    [bx + 0.15, by, bz + 0.85],
+                    [bx + 0.85, by, bz + 0.15],
+                ],
+                uv,
+                col,
+            );
+        }
+        BlockShape::Torch => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.4375, by, bz + 0.4375],
+                [bx + 0.5625, by + 0.625, bz + 0.5625],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Fence | BlockShape::FenceGate => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.375, by, bz + 0.375],
+                [bx + 0.625, by + 1.0, bz + 0.625],
+                meta,
+                bucket,
+            );
+            const ARM_BOXES: [(f32, f32, f32, f32); 4] = [
+                (0.625, 0.4375, 1.0, 0.5625),
+                (0.0, 0.4375, 0.375, 0.5625),
+                (0.4375, 0.625, 0.5625, 1.0),
+                (0.4375, 0.0, 0.5625, 0.375),
+            ];
+            for (bit, &(min_x, min_z, max_x, max_z)) in ARM_BOXES.iter().enumerate() {
+                if (fence_connect_mask & (1u8 << bit)) != 0 {
+                    emit_box_all_faces(
+                        light,
+                        [bx + min_x, by + 0.375, bz + min_z],
+                        [bx + max_x, by + 0.9375, bz + max_z],
+                        meta,
+                        bucket,
+                    );
+                }
+            }
+        }
+        BlockShape::Pane => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.4375, by, bz],
+                [bx + 0.5625, by + 1.0, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Door => {
+            let facing = state
+                .properties
+                .get("facing")
+                .map(|s| s.as_str())
+                .unwrap_or("north");
+            let (x0, z0, x1, z1) = match facing {
+                "east" => (0.0, 0.0, 0.1875, 1.0),
+                "west" => (0.8125, 0.0, 1.0, 1.0),
+                "south" => (0.0, 0.0, 1.0, 0.1875),
+                _ => (0.0, 0.8125, 1.0, 1.0),
+            };
+            emit_box_all_faces(
+                light,
+                [bx + x0, by, bz + z0],
+                [bx + x1, by + 1.0, bz + z1],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Trapdoor => {
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + 0.1875, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::SnowLayer => {
+            let layers = meta
+                .legacy_id
+                .map(|(_, d)| ((d & 7) + 1) as f32 / 8.0)
+                .unwrap_or(0.125);
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + layers, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Carpet
+        | BlockShape::Rail
+        | BlockShape::Redstone
+        | BlockShape::PressurePlate => {
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + 0.0625, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Bed => {
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + 0.5625, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Cactus => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.0625, by, bz + 0.0625],
+                [bx + 0.9375, by + 1.0, bz + 0.9375],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Cake => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.0625, by, bz + 0.0625],
+                [bx + 0.9375, by + 0.5, bz + 0.9375],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::EnchantTable | BlockShape::EndPortalFrame => {
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + 0.75, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Ladder | BlockShape::Vine => {
+            let facing = state
+                .properties
+                .get("facing")
+                .map(|s| s.as_str())
+                .unwrap_or("north");
+            let (x0, z0, x1, z1) = match facing {
+                "east" => (0.0, 0.0, 0.0625, 1.0),
+                "west" => (0.9375, 0.0, 1.0, 1.0),
+                "south" => (0.0, 0.0, 1.0, 0.0625),
+                _ => (0.0, 0.9375, 1.0, 1.0),
+            };
+            emit_box_all_faces(
+                light,
+                [bx + x0, by, bz + z0],
+                [bx + x1, by + 1.0, bz + z1],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::WallSign | BlockShape::SignPost => {
+            let placement = crate::sign_text::SignPlacement::from_block(world_pos, state, meta);
+            let board_col = shaded_color(meta, Face::Up, light.max(10), 255);
+            let uv = TextureAtlas::tile_uv(meta.face_tiles[Face::North.index()]);
+            placement.emit_board_box(bucket, uv, board_col);
+            if !placement.is_wall && !placement.is_hanging {
+                emit_box_all_faces(
+                    light,
+                    [bx + 0.46, by, bz + 0.46],
+                    [bx + 0.54, by + 0.58, bz + 0.54],
+                    meta,
+                    bucket,
+                );
+            }
+        }
+        BlockShape::Button | BlockShape::Lever => {
+            emit_box_all_faces(
+                light,
+                [bx + 0.35, by, bz + 0.35],
+                [bx + 0.65, by + 0.6, bz + 0.65],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::PistonBody | BlockShape::PistonHead => {
+            emit_box_all_faces(
+                light,
+                [bx, by, bz],
+                [bx + 1.0, by + 1.0, bz + 1.0],
+                meta,
+                bucket,
+            );
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn emit_box_all_faces(
-    snap: &ChunkNeighborSnapshot,
-    lx: i32,
-    wy: i32,
-    lz: i32,
+    light: u8,
     min: [f32; 3],
     max: [f32; 3],
     meta: &BlockMeta,
     bucket: &mut MeshBucket,
-    alpha: u8,
-    cull_same_liquid: Option<(BlockStateId, &BlockRegistry)>,
 ) {
-    let center_light = snap.get_light(lx, wy, lz);
+    let eff_light = light.max(10);
     for face in Face::ALL {
-        if let Some((self_id, reg)) = cull_same_liquid {
-            let n = face.normal();
-            let nb = snap.get_block(lx + n.x, wy + n.y, lz + n.z);
-            if nb == self_id || (nb != BlockStateId::AIR && reg.get_meta(nb).is_full_opaque_cube) {
-                continue;
-            }
-        }
-        let color = shaded_color(meta, face, center_light.max(10), alpha);
+        let color = shaded_color(meta, face, eff_light, 255);
         let uv = TextureAtlas::tile_uv(meta.face_tiles[face.index()]);
         let corners = unit_face_corners(face, min, max);
         bucket.push_quad(corners, uv, color);
@@ -1342,17 +1290,12 @@ impl LodTileOccupancy {
     }
 
     #[inline]
-    fn set_bit(&mut self, cx: usize, cy: usize, cz: usize) {
+    pub(crate) fn set_bit(&mut self, cx: usize, cy: usize, cz: usize) {
         let idx = (cy * self.xz_cells + cz) * self.xz_cells + cx;
         let word = idx >> 6;
         if let Some(slot) = self.bits.get_mut(word) {
             *slot |= 1u64 << (idx & 63);
         }
-    }
-
-    #[inline]
-    pub(crate) fn set_bit_public(&mut self, cx: usize, cy: usize, cz: usize) {
-        self.set_bit(cx, cy, cz);
     }
 
     #[inline]
@@ -1414,6 +1357,7 @@ pub fn mesh_lod_voxel_tile(
     step: u8,
     palette: &LodColorTable,
     min_y: i32,
+    reg: &BlockRegistry,
 ) -> (SectionMeshData, LodTileOccupancy) {
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::LodVoxelMesh);
     let step = if step <= 2 { 2u8 } else { 4u8 };
@@ -1457,16 +1401,12 @@ pub fn mesh_lod_voxel_tile(
         }
     }
 
-    let base_wx = (rx8 * 128) as f32;
-    let base_wz = (rz8 * 128) as f32;
-    let base_wy = min_y as f32;
-    let cell = s as f32;
     let quantize = step >= 4;
-
     let get_cell = |gx: isize, cy: isize, gz: isize| -> BlockStateId {
         if gx < 0
             || gx >= grid_xz as isize
-            || cz_out(gz, grid_xz)
+            || gz < 0
+            || gz >= grid_xz as isize
             || cy < 0
             || cy >= max_y_cells as isize
         {
@@ -1476,28 +1416,54 @@ pub fn mesh_lod_voxel_tile(
         }
     };
 
-    let face_entry = |id: BlockStateId, nb: BlockStateId, face: Face, shade: f32| -> Option<([u8; 4], bool)> {
-        if id == BlockStateId::AIR {
-            return None;
-        }
-        let vis = palette.get(id);
-        if nb != BlockStateId::AIR {
-            let nvis = palette.get(nb);
-            if vis.is_opaque && nvis.is_opaque {
+    emit_lod_voxel_faces(
+        grid_xz,
+        max_y_cells,
+        [(rx8 * 128) as f32, min_y as f32, (rz8 * 128) as f32],
+        s as f32,
+        &mut out,
+        |gx, cy, gz, dx, dy, dz, face, shade| {
+            let id = grid[(cy * grid_xz + gz) * grid_xz + gx];
+            if id == BlockStateId::AIR {
                 return None;
             }
-            if !vis.is_opaque && (nvis.is_opaque || nb == id) {
-                return None;
+            let vis = palette.get_with_reg(id, reg);
+            let nb = get_cell(gx as isize + dx, cy as isize + dy, gz as isize + dz);
+            if nb != BlockStateId::AIR {
+                let nvis = palette.get_with_reg(nb, reg);
+                if vis.is_opaque && nvis.is_opaque {
+                    return None;
+                }
+                if !vis.is_opaque && (nvis.is_opaque || nb == id) {
+                    return None;
+                }
             }
-        }
-        let mut col = scale_rgb(vis.face_colors[face.index()], shade);
-        if quantize {
-            col[0] &= 0xF8;
-            col[1] &= 0xF8;
-            col[2] &= 0xF8;
-        }
-        Some((col, vis.is_translucent))
-    };
+            let mut col = scale_rgb(vis.face_colors[face.index()], shade);
+            if quantize {
+                col[0] &= 0xF8;
+                col[1] &= 0xF8;
+                col[2] &= 0xF8;
+            }
+            Some((col, vis.is_translucent))
+        },
+    );
+
+    (out, occ)
+}
+
+/// Shared 6-face 2D greedy-meshing sweep for LOD 1/2 voxel tiles (normal and compare modes).
+/// Reuses a single side-face mask buffer across East/West and South/North passes.
+pub(crate) fn emit_lod_voxel_faces<F>(
+    grid_xz: usize,
+    max_y_cells: usize,
+    origin: [f32; 3],
+    cell: f32,
+    out: &mut SectionMeshData,
+    mut face_entry: F,
+) where
+    F: FnMut(usize, usize, usize, isize, isize, isize, Face, f32) -> Option<([u8; 4], bool)>,
+{
+    let [base_wx, base_wy, base_wz] = origin;
 
     // 1. Up (+Y) and Down (-Y): slice along cy, 2D greedy merge over (gx, gz)
     let mut mask_xz: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * grid_xz];
@@ -1505,16 +1471,9 @@ pub fn mesh_lod_voxel_tile(
         for cy in 0..max_y_cells {
             let mut any = false;
             for gz in 0..grid_xz {
-                let row_grid = (cy * grid_xz + gz) * grid_xz;
                 let row_mask = gz * grid_xz;
                 for gx in 0..grid_xz {
-                    let id = grid[row_grid + gx];
-                    let entry = if id != BlockStateId::AIR {
-                        let nb = get_cell(gx as isize, cy as isize + dy, gz as isize);
-                        face_entry(id, nb, face, shade)
-                    } else {
-                        None
-                    };
+                    let entry = face_entry(gx, cy, gz, 0, dy, 0, face, shade);
                     if entry.is_some() {
                         any = true;
                     }
@@ -1524,7 +1483,7 @@ pub fn mesh_lod_voxel_tile(
             if !any {
                 continue;
             }
-            greedy_merge_2d(&mut mask_xz, grid_xz, grid_xz, |u0, v0, w, h, col, is_trans| {
+            greedy_merge_2d(&mut mask_xz, grid_xz, grid_xz, |u0, v0, w, h, (col, is_trans)| {
                 let x0 = base_wx + (u0 as f32) * cell;
                 let x1 = base_wx + ((u0 + w) as f32) * cell;
                 let z0 = base_wz + (v0 as f32) * cell;
@@ -1534,15 +1493,15 @@ pub fn mesh_lod_voxel_tile(
                 let bucket = if is_trans { &mut out.translucent } else { &mut out.opaque };
                 bucket.push_quad(
                     unit_face_corners(face, [x0, y0, z0], [x1, y1, z1]),
-                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0; 4],
                     col,
                 );
             });
         }
     }
 
-    // 2. East (+X) and West (-X): slice along gx, 2D greedy merge over (u = gz, v = cy)
-    let mut mask_zy: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * max_y_cells];
+    // 2. East/West and South/North share a single `(grid_xz * max_y_cells)` side mask buffer
+    let mut mask_side: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * max_y_cells];
     for (face, dx, shade, nudge) in [
         (Face::East, 1isize, 0.68f32, [-0.05f32, 0.0f32]),
         (Face::West, -1isize, 0.68f32, [0.05f32, 0.0f32]),
@@ -1552,23 +1511,17 @@ pub fn mesh_lod_voxel_tile(
             for cy in 0..max_y_cells {
                 let row_mask = cy * grid_xz;
                 for gz in 0..grid_xz {
-                    let id = grid[(cy * grid_xz + gz) * grid_xz + gx];
-                    let entry = if id != BlockStateId::AIR {
-                        let nb = get_cell(gx as isize + dx, cy as isize, gz as isize);
-                        face_entry(id, nb, face, shade)
-                    } else {
-                        None
-                    };
+                    let entry = face_entry(gx, cy, gz, dx, 0, 0, face, shade);
                     if entry.is_some() {
                         any = true;
                     }
-                    mask_zy[row_mask + gz] = entry;
+                    mask_side[row_mask + gz] = entry;
                 }
             }
             if !any {
                 continue;
             }
-            greedy_merge_2d(&mut mask_zy, grid_xz, max_y_cells, |u0, v0, w, h, col, is_trans| {
+            greedy_merge_2d(&mut mask_side, grid_xz, max_y_cells, |u0, v0, w, h, (col, is_trans)| {
                 let x0 = base_wx + (gx as f32) * cell;
                 let x1 = x0 + cell;
                 let z0 = base_wz + (u0 as f32) * cell;
@@ -1585,8 +1538,6 @@ pub fn mesh_lod_voxel_tile(
         }
     }
 
-    // 3. South (+Z) and North (-Z): slice along gz, 2D greedy merge over (u = gx, v = cy)
-    let mut mask_xy: Vec<Option<([u8; 4], bool)>> = vec![None; grid_xz * max_y_cells];
     for (face, dz, shade, nudge) in [
         (Face::South, 1isize, 0.80f32, [0.0f32, -0.05f32]),
         (Face::North, -1isize, 0.80f32, [0.0f32, 0.05f32]),
@@ -1595,25 +1546,18 @@ pub fn mesh_lod_voxel_tile(
             let mut any = false;
             for cy in 0..max_y_cells {
                 let row_mask = cy * grid_xz;
-                let row_grid = (cy * grid_xz + gz) * grid_xz;
                 for gx in 0..grid_xz {
-                    let id = grid[row_grid + gx];
-                    let entry = if id != BlockStateId::AIR {
-                        let nb = get_cell(gx as isize, cy as isize, gz as isize + dz);
-                        face_entry(id, nb, face, shade)
-                    } else {
-                        None
-                    };
+                    let entry = face_entry(gx, cy, gz, 0, 0, dz, face, shade);
                     if entry.is_some() {
                         any = true;
                     }
-                    mask_xy[row_mask + gx] = entry;
+                    mask_side[row_mask + gx] = entry;
                 }
             }
             if !any {
                 continue;
             }
-            greedy_merge_2d(&mut mask_xy, grid_xz, max_y_cells, |u0, v0, w, h, col, is_trans| {
+            greedy_merge_2d(&mut mask_side, grid_xz, max_y_cells, |u0, v0, w, h, (col, is_trans)| {
                 let x0 = base_wx + (u0 as f32) * cell;
                 let x1 = base_wx + ((u0 + w) as f32) * cell;
                 let y0 = base_wy + (v0 as f32) * cell;
@@ -1629,40 +1573,34 @@ pub fn mesh_lod_voxel_tile(
             });
         }
     }
-
-    (out, occ)
 }
 
-#[inline]
-fn cz_out(gz: isize, grid_xz: usize) -> bool {
-    gz < 0 || gz >= grid_xz as isize
-}
-
-pub(crate) fn greedy_merge_2d<F>(
-    mask: &mut [Option<([u8; 4], bool)>],
+pub(crate) fn greedy_merge_2d<T, F>(
+    mask: &mut [Option<T>],
     u_len: usize,
     v_len: usize,
     mut emit: F,
 ) where
-    F: FnMut(usize, usize, usize, usize, [u8; 4], bool),
+    T: Copy + PartialEq,
+    F: FnMut(usize, usize, usize, usize, T),
 {
     for v in 0..v_len {
         let mut u = 0usize;
         while u < u_len {
             let idx = v * u_len + u;
-            let Some((col, is_trans)) = mask[idx] else {
+            let Some(val) = mask[idx] else {
                 u += 1;
                 continue;
             };
             let mut w = 1usize;
-            while u + w < u_len && mask[v * u_len + u + w] == Some((col, is_trans)) {
+            while u + w < u_len && mask[v * u_len + u + w] == Some(val) {
                 w += 1;
             }
             let mut h = 1usize;
             'rows: while v + h < v_len {
                 let row = (v + h) * u_len + u;
                 for du in 0..w {
-                    if mask[row + du] != Some((col, is_trans)) {
+                    if mask[row + du] != Some(val) {
                         break 'rows;
                     }
                 }
@@ -1674,7 +1612,7 @@ pub(crate) fn greedy_merge_2d<F>(
                     mask[row + du] = None;
                 }
             }
-            emit(u, v, w, h, col, is_trans);
+            emit(u, v, w, h, val);
             u += w;
         }
     }
@@ -1682,6 +1620,7 @@ pub(crate) fn greedy_merge_2d<F>(
 
 /// Builds a greedy-merged flat elevation-shaded overhead mesh for 2D Chunk View (`8x8` chunks)
 /// using exact `LodColorTable` atlas top-face colors.
+#[allow(clippy::too_many_arguments)]
 pub fn mesh_lod_overhead_tile(
     rx8: i32,
     rz8: i32,
@@ -1690,6 +1629,7 @@ pub fn mesh_lod_overhead_tile(
     palette: &LodColorTable,
     min_y: i32,
     max_y: i32,
+    reg: &BlockRegistry,
 ) -> SectionMeshData {
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::LodSurfaceMesh);
     let mut out = SectionMeshData::default();
@@ -1704,8 +1644,7 @@ pub fn mesh_lod_overhead_tile(
     };
     let grid_n = 128 / step;
     let sub_n = 16 / step;
-    let mut heights = vec![i32::MIN; grid_n * grid_n];
-    let mut colors = vec![[0u8; 4]; grid_n * grid_n];
+    let mut cells: Vec<Option<(i32, [u8; 4])>> = vec![None; grid_n * grid_n];
 
     let origin_cx = rx8 * 8;
     let origin_cz = rz8 * 8;
@@ -1725,16 +1664,15 @@ pub fn mesh_lod_overhead_tile(
                 let src_row = lz << 4;
                 for lx in 0..16 {
                     let h = surf.heights[src_row + lx];
-                    heights[dst_row + lx] = h;
                     if h != i32::MIN {
                         let b = surf.blocks[src_row + lx];
                         let col = if b != BlockStateId::AIR {
-                            let c = palette.get(b).face_colors[Face::Up.index()];
+                            let c = palette.get_with_reg(b, reg).face_colors[Face::Up.index()];
                             [c[0], c[1], c[2], 255]
                         } else {
                             surf.colors[src_row + lx]
                         };
-                        colors[dst_row + lx] = col;
+                        cells[dst_row + lx] = Some((h, col));
                     }
                 }
             }
@@ -1767,7 +1705,7 @@ pub fn mesh_lod_overhead_tile(
                             if surf.heights[idx] >= best_h.saturating_sub(2) {
                                 let b = surf.blocks[idx];
                                 let c = if b != BlockStateId::AIR {
-                                    palette.get(b).face_colors[Face::Up.index()]
+                                    palette.get_with_reg(b, reg).face_colors[Face::Up.index()]
                                 } else {
                                     surf.colors[idx]
                                 };
@@ -1779,14 +1717,14 @@ pub fn mesh_lod_overhead_tile(
                         }
                     }
                     let gidx = (gz_base + sz) * grid_n + (gx_base + sx);
-                    heights[gidx] = best_h;
                     let denom = cnt.max(1);
-                    colors[gidx] = [
+                    let col = [
                         ((r_sum / denom) as u8) & 0xF8,
                         ((g_sum / denom) as u8) & 0xF8,
                         ((b_sum / denom) as u8) & 0xF8,
                         255,
                     ];
+                    cells[gidx] = Some((best_h, col));
                 }
             }
         }
@@ -1797,57 +1735,20 @@ pub fn mesh_lod_overhead_tile(
     let cell = step as f32;
     let total_h = (max_y - min_y).max(1) as f32;
 
-    let mut visited = vec![false; grid_n * grid_n];
-    for gz in 0..grid_n {
-        for gx in 0..grid_n {
-            let idx = gz * grid_n + gx;
-            if visited[idx] || heights[idx] == i32::MIN {
-                continue;
-            }
-            let h = heights[idx];
-            let c = colors[idx];
-
-            let mut w = 1usize;
-            while gx + w < grid_n {
-                let nidx = gz * grid_n + (gx + w);
-                if visited[nidx] || heights[nidx] != h || colors[nidx] != c {
-                    break;
-                }
-                w += 1;
-            }
-            let mut d = 1usize;
-            'depth: while gz + d < grid_n {
-                let row_off = (gz + d) * grid_n + gx;
-                for ox in 0..w {
-                    let nidx = row_off + ox;
-                    if visited[nidx] || heights[nidx] != h || colors[nidx] != c {
-                        break 'depth;
-                    }
-                }
-                d += 1;
-            }
-            for oz in 0..d {
-                let row_off = (gz + oz) * grid_n + gx;
-                for ox in 0..w {
-                    visited[row_off + ox] = true;
-                }
-            }
-
-            let shade = 0.55 + ((h - min_y) as f32 / total_h).clamp(0.0, 1.0) * 0.45;
-            let top_col = scale_rgb(c, shade);
-            let x0 = base_wx + (gx as f32) * cell;
-            let x1 = base_wx + ((gx + w) as f32) * cell;
-            let z0 = base_wz + (gz as f32) * cell;
-            let z1 = base_wz + ((gz + d) as f32) * cell;
-            let y1 = (h + 1) as f32;
-
-            out.opaque.push_quad(
-                unit_face_corners(Face::Up, [x0, y1 - 1.0, z0], [x1, y1, z1]),
-                [0.0, 0.0, 0.0, 0.0],
-                top_col,
-            );
-        }
-    }
+    greedy_merge_2d(&mut cells, grid_n, grid_n, |gx, gz, w, d, (h, c)| {
+        let shade = 0.55 + ((h - min_y) as f32 / total_h).clamp(0.0, 1.0) * 0.45;
+        let top_col = scale_rgb(c, shade);
+        let x0 = base_wx + (gx as f32) * cell;
+        let x1 = base_wx + ((gx + w) as f32) * cell;
+        let z0 = base_wz + (gz as f32) * cell;
+        let z1 = base_wz + ((gz + d) as f32) * cell;
+        let y1 = (h + 1) as f32;
+        out.opaque.push_quad(
+            unit_face_corners(Face::Up, [x0, y1 - 1.0, z0], [x1, y1, z1]),
+            [0.0; 4],
+            top_col,
+        );
+    });
 
     out
 }
@@ -1860,58 +1761,6 @@ pub(crate) fn scale_rgb(c: [u8; 4], factor: f32) -> [u8; 4] {
         (c[2] as f32 * factor).clamp(0.0, 255.0) as u8,
         c[3],
     ]
-}
-
-/// Top-down elevation-shaded mesh for LOD 2 (2D Chunk View) and LOD 1 (Distant chunks).
-pub fn mesh_chunk_overhead(chunk: &Chunk, reg: &BlockRegistry, flat_lod1: bool) -> SectionMeshData {
-    let mut out = SectionMeshData::default();
-    let cx_off = (chunk.pos.cx() * 16) as f32;
-    let cz_off = (chunk.pos.cz() * 16) as f32;
-    let min_y = chunk.min_y();
-    let max_y = chunk.max_y();
-    let total_h = (max_y - min_y).max(1) as f32;
-
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let hm = chunk.heightmap[(lz << 4) | lx].clamp(min_y, max_y);
-            let mut found = BlockStateId::AIR;
-            let mut found_y = min_y;
-            for y in (min_y..=hm.min(max_y - 1)).rev() {
-                let b = chunk.get_block(lx, y, lz);
-                if b != BlockStateId::AIR {
-                    found = b;
-                    found_y = y;
-                    break;
-                }
-            }
-            if found == BlockStateId::AIR {
-                continue;
-            }
-            let meta = reg.get_meta(found);
-            let uv = TextureAtlas::tile_uv(meta.face_tiles[Face::Up.index()]);
-            let shade = if flat_lod1 {
-                1.0
-            } else {
-                0.5 + ((found_y - min_y) as f32 / total_h) * 0.5
-            };
-            let tint = meta.tint.rgb_multiplier();
-            let col = [
-                (tint[0] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                (tint[1] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                (tint[2] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                255,
-            ];
-            let bx = cx_off + lx as f32;
-            let by = found_y as f32 + 1.0;
-            let bz = cz_off + lz as f32;
-            out.opaque.push_quad(
-                unit_face_corners(Face::Up, [bx, by - 1.0, bz], [bx + 1.0, by, bz + 1.0]),
-                uv,
-                col,
-            );
-        }
-    }
-    out
 }
 
 /// Builds a translucent 3D ghost mesh for Clone / Import / Brush previews.
@@ -1969,23 +1818,4 @@ pub fn mesh_volume_preview(
     }
 
     out
-}
-
-pub fn build_chunk_snapshots(
-    chunks: &BTreeMap<(i32, i32), Chunk>,
-    targets: &[(i32, i32)],
-) -> Vec<ChunkNeighborSnapshot> {
-    targets
-        .iter()
-        .filter_map(|&(cx, cz)| {
-            let center = Arc::new(chunks.get(&(cx, cz))?.clone());
-            Some(ChunkNeighborSnapshot {
-                center,
-                east: chunks.get(&(cx + 1, cz)).cloned().map(Arc::new),
-                west: chunks.get(&(cx - 1, cz)).cloned().map(Arc::new),
-                south: chunks.get(&(cx, cz + 1)).cloned().map(Arc::new),
-                north: chunks.get(&(cx, cz - 1)).cloned().map(Arc::new),
-            })
-        })
-        .collect()
 }

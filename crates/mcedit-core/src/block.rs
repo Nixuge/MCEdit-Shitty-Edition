@@ -526,7 +526,6 @@ impl BlockRegistry {
             ("minecraft:oak_button", 143, 0, "Oak Button"),
             ("minecraft:wall_torch", 50, 1, "Wall Torch"),
             ("minecraft:redstone_wall_torch", 76, 1, "Redstone Wall Torch"),
-            ("minecraft:Bubble_column", 9, 0, "Bubble Column"),
             ("minecraft:bubble_column", 9, 0, "Bubble Column"),
             // 1.14–1.21 blocks mapped to closest visual tile + custom map colors
             ("minecraft:deepslate", 1, 5, "Deepslate"),
@@ -613,7 +612,6 @@ impl BlockRegistry {
             ("minecraft:cracked_deepslate_tiles", 98, 2, "Cracked Deepslate Tiles"),
             ("minecraft:chiseled_deepslate", 98, 3, "Chiseled Deepslate"),
             ("minecraft:infested_deepslate", 1, 5, "Infested Deepslate"),
-            ("minecraft:smooth_stone_slab", 44, 0, "Smooth Stone Slab"),
         ];
 
         for &(name, leg_id, leg_data, display) in alias_from_legacy {
@@ -764,22 +762,26 @@ impl BlockRegistry {
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<BlockStateId> {
-        let normalized = if name.contains(':') {
-            name.to_string()
+        let normalized: std::borrow::Cow<'_, str> = if name.contains(':') {
+            std::borrow::Cow::Borrowed(name)
         } else {
-            format!("minecraft:{name}")
+            std::borrow::Cow::Owned(format!("minecraft:{name}"))
         };
-        if let Some(&id) = self.default_by_name.get(&normalized) {
-            return Some(id);
-        }
-        if let Some(&id) = self.by_state.get(&BlockState::new(&normalized)) {
-            return Some(id);
-        }
-        self.states
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.name == normalized)
-            .map(|(i, _)| BlockStateId(i as u32))
+        self.default_by_name.get(normalized.as_ref()).copied()
+    }
+
+    /// Resolves a block name (without properties) using `default_by_name` or pattern-matched
+    /// family fallback, with zero allocations when `name` already includes a namespace.
+    pub fn resolve_name_readonly(&self, name: &str) -> Option<BlockStateId> {
+        let normalized: std::borrow::Cow<'_, str> = if name.contains(':') {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            std::borrow::Cow::Owned(format!("minecraft:{name}"))
+        };
+        self.default_by_name
+            .get(normalized.as_ref())
+            .copied()
+            .or_else(|| self.fallback_base_for_name(normalized.as_ref()))
     }
 
     /// Resolves `state` without mutating the registry: returns the exact `BlockStateId` if

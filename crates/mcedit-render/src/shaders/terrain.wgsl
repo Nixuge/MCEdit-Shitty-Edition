@@ -1,6 +1,5 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
-    cam_pos: vec4<f32>,
     diff_params: vec4<f32>, // x = overlay_strength, y = only_a_alpha, z = only_b_alpha, w = unused
     sel_min: vec4<f32>,     // xyz = selection min world block coord, w = 1.0 when active else 0.0
     sel_max: vec4<f32>,     // xyz = selection max world block coord, w = unused
@@ -174,6 +173,15 @@ fn sample_pos_from_world(world_pos: vec3<f32>) -> vec3<f32> {
     return world_pos - n * 0.01;
 }
 
+// Guarded by dynamically uniform `u_cam.sel_min.w >= 0.5` so fragments skip derivative/normalize
+// math whenever no selection is active, while remaining valid in uniform control flow before discard.
+fn maybe_sample_pos(world_pos: vec3<f32>) -> vec3<f32> {
+    if u_cam.sel_min.w >= 0.5 {
+        return sample_pos_from_world(world_pos);
+    }
+    return vec3<f32>(0.0);
+}
+
 fn apply_selection_tint(rgb: vec3<f32>, sample_pos: vec3<f32>) -> vec3<f32> {
     if u_cam.sel_min.w < 0.5 {
         return rgb;
@@ -225,7 +233,7 @@ fn fs_packed_translucent(in: VsOutPacked) -> @location(0) vec4<f32> {
 @fragment
 fn fs_opaque(in: VsOut) -> @location(0) vec4<f32> {
     let tex = sample_atlas_mip(in.uv);
-    let sp = sample_pos_from_world(in.world_pos);
+    let sp = maybe_sample_pos(in.world_pos);
     let rgb = apply_selection_tint(tex.rgb * in.color.rgb, sp);
     return vec4<f32>(rgb, 1.0);
 }
@@ -233,7 +241,7 @@ fn fs_opaque(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_cutout(in: VsOut) -> @location(0) vec4<f32> {
     let tex = sample_atlas_mip(in.uv);
-    let sp = sample_pos_from_world(in.world_pos);
+    let sp = maybe_sample_pos(in.world_pos);
     if tex.a < 0.5 {
         discard;
     }
@@ -264,17 +272,20 @@ fn is_chunk_lod0(cx: i32, cz: i32) -> bool {
     return ((word >> bit_idx) & 1u) != 0u;
 }
 
+fn should_discard_lod0(world_pos: vec3<f32>, uv: vec2<f32>) -> bool {
+    if u_cam.lod0_origin.z == 0 {
+        return false;
+    }
+    let cx = i32(floor((world_pos.x + uv.x) / 16.0));
+    let cz = i32(floor((world_pos.z + uv.y) / 16.0));
+    return is_chunk_lod0(cx, cz);
+}
+
 @fragment
 fn fs_lod(in: VsOut) -> @location(0) vec4<f32> {
-    let sp = sample_pos_from_world(in.world_pos);
-    if u_cam.lod0_origin.z != 0 {
-        let sample_x = in.world_pos.x + in.uv.x;
-        let sample_z = in.world_pos.z + in.uv.y;
-        let cx = i32(floor(sample_x / 16.0));
-        let cz = i32(floor(sample_z / 16.0));
-        if is_chunk_lod0(cx, cz) {
-            discard;
-        }
+    let sp = maybe_sample_pos(in.world_pos);
+    if should_discard_lod0(in.world_pos, in.uv) {
+        discard;
     }
     let rgb = apply_selection_tint(in.color.rgb, sp);
     return vec4<f32>(rgb, 1.0);
@@ -282,15 +293,9 @@ fn fs_lod(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_lod_translucent(in: VsOut) -> @location(0) vec4<f32> {
-    let sp = sample_pos_from_world(in.world_pos);
-    if u_cam.lod0_origin.z != 0 {
-        let sample_x = in.world_pos.x + in.uv.x;
-        let sample_z = in.world_pos.z + in.uv.y;
-        let cx = i32(floor(sample_x / 16.0));
-        let cz = i32(floor(sample_z / 16.0));
-        if is_chunk_lod0(cx, cz) {
-            discard;
-        }
+    let sp = maybe_sample_pos(in.world_pos);
+    if should_discard_lod0(in.world_pos, in.uv) {
+        discard;
     }
     let rgb = apply_selection_tint(in.color.rgb, sp);
     return vec4<f32>(rgb, in.color.a);
@@ -299,7 +304,7 @@ fn fs_lod_translucent(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     let tex = sample_atlas_mip(in.uv);
-    let sp = sample_pos_from_world(in.world_pos);
+    let sp = maybe_sample_pos(in.world_pos);
     if tex.a < 0.01 {
         discard;
     }

@@ -21,6 +21,7 @@ pub struct CompareWorld {
     pub format_name: String,
     pub format: Arc<dyn WorldFormat>,
     pub known_chunks: AHashMap<DimensionId, AHashSet<ChunkPos>>,
+    pub known_regions: AHashMap<DimensionId, AHashSet<(i32, i32)>>,
     pub min_y: i32,
     pub max_y: i32,
     pub chunk_cache: CompareChunkCache,
@@ -43,8 +44,11 @@ impl CompareWorld {
             dimensions.push(DimensionId::Overworld);
         }
         let mut known_chunks = AHashMap::new();
+        let mut known_regions = AHashMap::new();
         for &dim in &dimensions {
             let list = format.list_chunks(dim).map_err(|e| e.to_string())?;
+            let regions: AHashSet<(i32, i32)> = list.iter().map(|cp| cp.region_pos()).collect();
+            known_regions.insert(dim, regions);
             known_chunks.insert(dim, list.into_iter().collect());
         }
         let root_path = format.root_path().to_path_buf();
@@ -65,6 +69,7 @@ impl CompareWorld {
             format_name: metadata.format_name,
             format,
             known_chunks,
+            known_regions,
             min_y,
             max_y,
             chunk_cache: Arc::new(RwLock::new(AHashMap::new())),
@@ -265,15 +270,15 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             {
                 editor.set_browser_dir(parent.to_path_buf());
             }
-            if let Some(saves) = crate::config::AppConfig::minecraft_saves_dir()
+            if let Some(saves) = crate::config::AppConfig::cached_minecraft_saves_dir()
                 && ui.small_button("Saves").clicked()
             {
-                editor.set_browser_dir(saves);
+                editor.set_browser_dir(saves.clone());
             }
-            if let Some(base) = directories::BaseDirs::new()
+            if let Some(home) = crate::config::AppConfig::cached_home_dir()
                 && ui.small_button("Home").clicked()
             {
-                editor.set_browser_dir(base.home_dir().to_path_buf());
+                editor.set_browser_dir(home.clone());
             }
             if ui.small_button("Refresh").clicked() {
                 editor.browser_dirty = true;
@@ -285,7 +290,7 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
                 .color(Color32::GRAY),
         );
 
-        if editor.browser_dir.join("level.dat").is_file() {
+        if editor.browser_dir_is_world {
             let name = editor
                 .browser_dir
                 .file_name()
@@ -303,23 +308,17 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             }
         }
 
-        let mut entries = editor.browser_entries.clone();
-        entries.sort_by(|a, b| {
-            b.is_world
-                .cmp(&a.is_world)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
-
+        let mut nav_dir: Option<PathBuf> = None;
         let avail_h = (ui.available_height() - 12.0).max(160.0);
         egui::ScrollArea::vertical()
             .id_salt("compare_folder_browser")
             .max_height(avail_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if entries.is_empty() {
+                if editor.browser_entries.is_empty() {
                     ui.label(RichText::new("(Empty folder)").small().color(Color32::GRAY));
                 }
-                for entry in entries {
+                for entry in &editor.browser_entries {
                     ui.horizontal(|ui| {
                         if entry.is_world {
                             let is_world_a = world_a_root.as_ref() == Some(&entry.path);
@@ -345,14 +344,17 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
                                 .on_hover_text("Open subfolder")
                                 .clicked()
                             {
-                                editor.set_browser_dir(entry.path);
+                                nav_dir = Some(entry.path.clone());
                             }
                         } else if ui.button(format!("[Dir] {}", entry.name)).clicked() {
-                            editor.set_browser_dir(entry.path);
+                            nav_dir = Some(entry.path.clone());
                         }
                     });
                 }
             });
+        if let Some(dir) = nav_dir {
+            editor.set_browser_dir(dir);
+        }
     }
 
     if let Some(err) = &editor.compare.last_error {
@@ -710,11 +712,14 @@ mod tests {
             DimensionId::Overworld,
             cmp_world.format.as_ref(),
             sel,
-            [0, 0, 0],
-            true,
-            false,
+            mcedit_core::CopyFromFormatOptions {
+                block_offset: [0, 0, 0],
+                only_differing: true,
+                ignore_properties: false,
+            },
             &mut tx,
-        );
+        )
+        .unwrap();
         assert_eq!(changed, 2, "expected 2 differing blocks copied (dirt + gold)");
         tx.commit(&mut world_a);
 
@@ -798,11 +803,14 @@ mod tests {
             DimensionId::Overworld,
             cmp_world.format.as_ref(),
             sel,
-            [2, 2, 1],
-            true,
-            false,
+            mcedit_core::CopyFromFormatOptions {
+                block_offset: [2, 2, 1],
+                only_differing: true,
+                ignore_properties: false,
+            },
             &mut tx,
-        );
+        )
+        .unwrap();
         assert_eq!(changed, 1);
         tx.commit(&mut world_a);
 

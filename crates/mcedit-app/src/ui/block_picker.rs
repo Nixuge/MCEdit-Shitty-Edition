@@ -1,7 +1,8 @@
 use crate::editor::EditorState;
 use egui::Context;
-use mcedit_core::{BlockState, BlockStateId};
+use mcedit_core::{BlockState, BlockStateId, Face};
 use mcedit_plugins::ParamValue;
+use mcedit_render::TextureAtlas;
 
 #[derive(Debug, Clone)]
 pub enum BlockPickerTarget {
@@ -18,7 +19,8 @@ pub struct BlockPickerModal {
     pub allow_wildcard: bool,
     pub match_base_only: bool,
     pub cached_ids: Vec<BlockStateId>,
-    pub last_query: String,
+    pub last_query: Option<String>,
+    pub just_opened: bool,
 }
 
 impl BlockPickerModal {
@@ -35,20 +37,21 @@ impl BlockPickerModal {
             allow_wildcard,
             match_base_only,
             cached_ids: Vec::new(),
-            last_query: "__init__".to_string(),
+            last_query: None,
+            just_opened: true,
         }
     }
 }
 
-pub fn draw(ctx: &Context, editor: &mut EditorState, atlas_tex_id: Option<egui::TextureId>) {
+pub fn draw(ctx: &Context, editor: &mut EditorState, atlas_tex_id: egui::TextureId) {
     let Some(mut modal) = editor.block_picker.take() else {
         return;
     };
 
-    if modal.query != modal.last_query {
+    if modal.last_query.as_deref() != Some(modal.query.as_str()) {
         let reg = editor.registry.read();
         modal.cached_ids = reg.search(&modal.query);
-        modal.last_query = modal.query.clone();
+        modal.last_query = Some(modal.query.clone());
     }
 
     let mut close = false;
@@ -63,8 +66,9 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, atlas_tex_id: Option<egui::
             ui.horizontal(|ui| {
                 ui.label("Search:");
                 let resp = ui.text_edit_singleline(&mut modal.query);
-                if modal.last_query.is_empty() {
+                if modal.just_opened {
                     resp.request_focus();
+                    modal.just_opened = false;
                 }
                 if ui.button("Clear").clicked() {
                     modal.query.clear();
@@ -93,21 +97,18 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, atlas_tex_id: Option<egui::
                         let is_sel = st == &modal.selected;
 
                         ui.horizontal(|ui| {
-                            if let Some(tid) = atlas_tex_id {
-                                let tile = meta.face_tiles[2]; // top face
-                                let u0 = tile[0] as f32 / 32.0;
-                                let v0 = tile[1] as f32 / 32.0;
-                                let uv = egui::Rect::from_min_max(
-                                    egui::pos2(u0, v0),
-                                    egui::pos2(u0 + 1.0 / 32.0, v0 + 1.0 / 32.0),
-                                );
-                                let img = egui::Image::new(egui::load::SizedTexture::new(
-                                    tid,
-                                    egui::vec2(18.0, 18.0),
-                                ))
-                                .uv(uv);
-                                ui.add(img);
-                            }
+                            let tile = meta.face_tiles[Face::Up.index()];
+                            let [u0, v0, u1, v1] = TextureAtlas::tile_uv(tile);
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(u0, v0),
+                                egui::pos2(u1, v1),
+                            );
+                            let img = egui::Image::new(egui::load::SizedTexture::new(
+                                atlas_tex_id,
+                                egui::vec2(18.0, 18.0),
+                            ))
+                            .uv(uv);
+                            ui.add(img);
 
                             let leg_str = meta
                                 .legacy_id
