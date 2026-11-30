@@ -274,6 +274,7 @@ pub struct AppConfig {
     pub show_terrain_populated: bool,
     pub show_ceiling: bool,
     pub show_floor_grid: bool,
+    pub black_skybox: bool,
     pub left_panel_style: PanelBackgroundStyle,
     #[serde(default = "default_accent_color")]
     pub accent_color: [u8; 3],
@@ -321,6 +322,7 @@ impl Default for AppConfig {
             show_terrain_populated: false,
             show_ceiling: false,
             show_floor_grid: true,
+            black_skybox: false,
             left_panel_style: PanelBackgroundStyle::BlurredGlass,
             accent_color: DEFAULT_ACCENT_COLOR,
             invalid_world_behavior: InvalidWorldBehavior::AskOpenInBrowser,

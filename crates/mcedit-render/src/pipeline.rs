@@ -32,6 +32,9 @@ struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     diff_params: [f32; 4],
+    sel_min: [f32; 4],
+    sel_max: [f32; 4],
+    sel_color: [f32; 4],
     lod0_origin: [i32; 4],
     lod0_mask: [[[u32; 4]; 16]; 32],
 }
@@ -772,6 +775,9 @@ pub struct WorldRenderer {
     pub preview_origin: Vec3,
     sign_text_mesh: Option<GpuBucket>,
     pub diff_params: [f32; 4],
+    sel_min: [f32; 4],
+    sel_max: [f32; 4],
+    sel_color: [f32; 4],
 }
 
 impl WorldRenderer {
@@ -1355,6 +1361,9 @@ impl WorldRenderer {
             preview_origin: Vec3::ZERO,
             sign_text_mesh: None,
             diff_params: [0.55, 0.85, 0.62, 0.0],
+            sel_min: [0.0; 4],
+            sel_max: [0.0; 4],
+            sel_color: [0.99, 0.63, 0.01, 0.36],
         }
     }
 
@@ -1383,6 +1392,24 @@ impl WorldRenderer {
                 },
             ],
         })
+    }
+
+    /// Highlights all terrain block surfaces strictly inside `[min, max)` with the given accent color
+    /// directly in the terrain shader (zero CPU re-meshing, pixel-exact even across greedy-merged quads).
+    pub fn set_selection_highlight(
+        &mut self,
+        bounds: Option<(Vec3, Vec3)>,
+        color_rgb: [f32; 3],
+        strength: f32,
+    ) {
+        if let Some((mn, mx)) = bounds {
+            self.sel_min = [mn.x, mn.y, mn.z, 1.0];
+            self.sel_max = [mx.x, mx.y, mx.z, 0.0];
+            self.sel_color = [color_rgb[0], color_rgb[1], color_rgb[2], strength];
+        } else {
+            self.sel_min = [0.0; 4];
+            self.sel_max = [0.0; 4];
+        }
     }
 
     pub fn set_sign_text_mesh(&mut self, device: &wgpu::Device, bucket: Option<&MeshBucket>) {
@@ -1937,6 +1964,9 @@ impl WorldRenderer {
             view_proj: vp.to_cols_array_2d(),
             cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
             diff_params: self.diff_params,
+            sel_min: self.sel_min,
+            sel_max: self.sel_max,
+            sel_color: self.sel_color,
             lod0_origin: self.cached_lod0_origin,
             lod0_mask: *self.cached_lod0_mask,
         };
@@ -1955,6 +1985,9 @@ impl WorldRenderer {
                 view_proj: preview_vp.to_cols_array_2d(),
                 cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
                 diff_params: self.diff_params,
+                sel_min: [0.0; 4],
+                sel_max: [0.0; 4],
+                sel_color: [0.0; 4],
                 lod0_origin: [0; 4],
                 lod0_mask: [[[0; 4]; 16]; 32],
             };

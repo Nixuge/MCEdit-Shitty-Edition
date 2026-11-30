@@ -363,6 +363,12 @@ fn draw_in_window_menus(ui: &mut Ui, editor: &mut EditorState, renderer: &mut Wo
             editor.chunk_grid_dirty = true;
             editor.config.save();
         }
+        if ui
+            .checkbox(&mut editor.config.black_skybox, "Black Skybox")
+            .changed()
+        {
+            editor.config.save();
+        }
         ui.separator();
         if ui.button("Load Resource Pack...").clicked() {
             ui.close();

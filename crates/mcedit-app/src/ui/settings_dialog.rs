@@ -442,6 +442,16 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
         editor.chunk_grid_dirty = true;
         editor.config.save();
     }
+    if accent_checkbox(
+        ui,
+        &mut editor.config.black_skybox,
+        "Black Skybox",
+        accent_rgb,
+    )
+    .changed()
+    {
+        editor.config.save();
+    }
 
     ui.add_space(10.0);
     ui.separator();

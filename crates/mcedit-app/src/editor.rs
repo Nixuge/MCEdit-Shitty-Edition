@@ -2812,21 +2812,50 @@ impl EditorState {
         }
     }
 
+    /// Returns the world-space `[min, max)` bounds of the active selection (or live two-click
+    /// preview) so the terrain shader can highlight exact blocks inside the selection.
+    pub fn active_selection_highlight_bounds(&self) -> Option<(Vec3, Vec3)> {
+        if let Some(b) = self.selection.box_ {
+            return Some((b.min.as_vec3(), b.max.as_vec3()));
+        }
+        if let Some(ca) = self.selection.corner_a {
+            if self.selection.click_selecting
+                && let Some((ro, rd)) = self.cursor_ray
+            {
+                let target = self.selection_target_pos(ro, rd);
+                let preview = BoundingBox::from_corners_inclusive(ca, target);
+                return Some((preview.min.as_vec3(), preview.max.as_vec3()));
+            }
+            return Some((ca.as_vec3(), (ca + IVec3::ONE).as_vec3()));
+        }
+        None
+    }
+
     pub fn build_overlays(&self, overlays: &mut OverlayMeshBuilder) {
         overlays.clear();
 
         let mut hovering_selection_face = false;
+        let [ar, ag, ab] = self.config.accent_color;
+        let acc = |a: f32| [ar as f32 / 255.0, ag as f32 / 255.0, ab as f32 / 255.0, a];
+        let acc_bright = |a: f32| {
+            [
+                ((ar as f32 / 255.0) * 0.72 + 0.28).min(1.0),
+                ((ag as f32 / 255.0) * 0.72 + 0.28).min(1.0),
+                ((ab as f32 / 255.0) * 0.72 + 0.28).min(1.0),
+                a,
+            ]
+        };
 
         // Selection Box & Face Hover Highlight (works from ANY distance using cursor_ray directly!)
         if let Some(b) = self.selection.box_ {
             let min = b.min.as_vec3();
             let max = b.max.as_vec3();
             let is_dragging = self.selection.creating_drag_start.is_some();
-            overlays.push_filled_box(min, max, [0.25, 0.55, 1.0, 0.14]);
+            overlays.push_filled_box(min, max, acc(0.16));
             let wire_col = if is_dragging {
-                [1.0, 0.92, 0.35, 0.98]
+                acc_bright(0.98)
             } else {
-                [0.4, 0.8, 1.0, 0.92]
+                acc(0.95)
             };
             overlays.push_wire_box(min, max, wire_col);
 
@@ -2837,8 +2866,8 @@ impl EditorState {
                     overlays.push_mcedit_face_highlight(
                         b,
                         drag.active_face,
-                        [0.45, 0.78, 1.0, 0.34],
-                        [0.95, 0.65, 0.2, 0.92],
+                        acc(0.38),
+                        acc_bright(0.95),
                     );
                 } else if !self.selection.click_selecting
                     && let Some((ro, rd)) = self.cursor_ray
@@ -2853,8 +2882,8 @@ impl EditorState {
                     overlays.push_mcedit_face_highlight(
                         b,
                         face,
-                        [0.45, 0.78, 1.0, 0.28],
-                        [0.95, 0.65, 0.2, 0.92],
+                        acc(0.30),
+                        acc_bright(0.95),
                     );
                 }
             }
@@ -2863,12 +2892,12 @@ impl EditorState {
             overlays.push_filled_box(
                 ca.as_vec3(),
                 (ca + IVec3::ONE).as_vec3(),
-                [0.2, 0.6, 1.0, 0.35],
+                acc(0.35),
             );
             overlays.push_wire_box(
                 ca.as_vec3(),
                 (ca + IVec3::ONE).as_vec3(),
-                [0.4, 0.9, 1.0, 0.95],
+                acc_bright(0.95),
             );
             if self.selection.click_selecting
                 && let Some((ro, rd)) = self.cursor_ray
@@ -2878,12 +2907,12 @@ impl EditorState {
                 overlays.push_filled_box(
                     preview.min.as_vec3(),
                     preview.max.as_vec3(),
-                    [0.35, 0.75, 1.0, 0.10],
+                    acc(0.12),
                 );
                 overlays.push_wire_box(
                     preview.min.as_vec3(),
                     preview.max.as_vec3(),
-                    [1.0, 0.92, 0.35, 0.85],
+                    acc_bright(0.90),
                 );
             }
         }
@@ -2903,13 +2932,13 @@ impl EditorState {
                     _ => hit.block_pos,
                 };
                 let mn = p.as_vec3();
-                overlays.push_wire_box(mn, mn + Vec3::ONE, [1.0, 1.0, 0.4, 0.95]);
+                overlays.push_wire_box(mn, mn + Vec3::ONE, acc_bright(0.95));
             } else if self.active_tool == ToolId::Select
                 && self.selection.dragging_face.is_none()
                 && let Some((ro, rd)) = self.cursor_ray
             {
                 let p = self.selection_target_pos(ro, rd).as_vec3();
-                overlays.push_wire_box(p, p + Vec3::ONE, [0.45, 0.95, 1.0, 0.75]);
+                overlays.push_wire_box(p, p + Vec3::ONE, acc(0.80));
             }
         }
 
@@ -2930,7 +2959,7 @@ impl EditorState {
             let max_y = world.max_y() as f32;
 
             for &cp in &self.selected_chunks {
-                overlays.push_chunk_marker(cp, min_y, max_y, [0.2, 0.85, 0.4, 0.16]);
+                overlays.push_chunk_marker(cp, min_y, max_y, acc(0.20));
             }
 
             if self.config.show_chunk_borders {
@@ -3077,6 +3106,9 @@ impl EditorState {
     }
 
     pub fn sky_color(&self) -> [f32; 4] {
+        if self.config.black_skybox {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         match self.world.as_ref().map(|w| w.active_dim).or(self.last_dim) {
             Some(DimensionId::Nether) => [0.22, 0.04, 0.04, 1.0],
             Some(DimensionId::End) => [0.08, 0.09, 0.11, 1.0],

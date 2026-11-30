@@ -33,6 +33,7 @@ pub enum MenuCommand {
     ToggleBlockHud,
     ToggleChunkBorders,
     ToggleFloorGrid,
+    ToggleBlackSkybox,
     LoadResourcePack,
     ResetDefaultTextures,
     OpenSettings,
@@ -70,6 +71,7 @@ impl MenuCommand {
             "view.block_hud" => Some(Self::ToggleBlockHud),
             "view.chunk_borders" => Some(Self::ToggleChunkBorders),
             "view.floor_grid" => Some(Self::ToggleFloorGrid),
+            "view.black_skybox" => Some(Self::ToggleBlackSkybox),
             "view.load_resource_pack" => Some(Self::LoadResourcePack),
             "view.reset_textures" => Some(Self::ResetDefaultTextures),
             "view.perf_overlay" => Some(Self::TogglePerfOverlay),
@@ -106,6 +108,7 @@ pub struct NativeMenuBar {
     block_hud_item: CheckMenuItem,
     chunk_borders_item: CheckMenuItem,
     floor_grid_item: CheckMenuItem,
+    black_skybox_item: CheckMenuItem,
     reset_textures_item: MenuItem,
     perf_overlay_item: CheckMenuItem,
     trace_item: CheckMenuItem,
@@ -318,6 +321,13 @@ impl NativeMenuBar {
             config.show_floor_grid,
             None,
         );
+        let black_skybox_item = CheckMenuItem::with_id(
+            "view.black_skybox",
+            "Black Skybox",
+            true,
+            config.black_skybox,
+            None,
+        );
         let perf_overlay_item = CheckMenuItem::with_id(
             "view.perf_overlay",
             "Performance Overlay (F3)",
@@ -358,6 +368,7 @@ impl NativeMenuBar {
                 &block_hud_item,
                 &chunk_borders_item,
                 &floor_grid_item,
+                &black_skybox_item,
                 &PredefinedMenuItem::separator(),
                 &perf_overlay_item,
                 &trace_item,
@@ -409,6 +420,7 @@ impl NativeMenuBar {
             block_hud_item,
             chunk_borders_item,
             floor_grid_item,
+            black_skybox_item,
             reset_textures_item,
             perf_overlay_item,
             trace_item,
@@ -454,6 +466,7 @@ impl NativeMenuBar {
         self.block_hud_item.set_checked(config.show_block_hud);
         self.chunk_borders_item.set_checked(config.show_chunk_borders);
         self.floor_grid_item.set_checked(config.show_floor_grid);
+        self.black_skybox_item.set_checked(config.black_skybox);
         self.reset_textures_item
             .set_enabled(config.resource_pack_path.is_some());
     }

@@ -59,6 +59,7 @@ struct MenuSyncState {
     show_block_hud: bool,
     show_chunk_borders: bool,
     show_floor_grid: bool,
+    black_skybox: bool,
     has_resource_pack: bool,
     show_perf: bool,
     tracing: bool,
@@ -321,6 +322,7 @@ impl McEditApp {
             show_block_hud: self.editor.config.show_block_hud,
             show_chunk_borders: self.editor.config.show_chunk_borders,
             show_floor_grid: self.editor.config.show_floor_grid,
+            black_skybox: self.editor.config.black_skybox,
             has_resource_pack: self.editor.config.resource_pack_path.is_some(),
             show_perf: self.editor.show_profiler_overlay,
             tracing: mcedit_core::profiler::trace_enabled(),
@@ -460,6 +462,10 @@ impl McEditApp {
             MenuCommand::ToggleFloorGrid => {
                 self.editor.config.show_floor_grid = !self.editor.config.show_floor_grid;
                 self.editor.chunk_grid_dirty = true;
+                self.editor.config.save();
+            }
+            MenuCommand::ToggleBlackSkybox => {
+                self.editor.config.black_skybox = !self.editor.config.black_skybox;
                 self.editor.config.save();
             }
             MenuCommand::LoadResourcePack => {
@@ -949,6 +955,12 @@ impl McEditApp {
         mcedit_core::profiler::record(mcedit_core::profiler::Stage::FramePump, pump_dur);
         self.editor.ensure_nearby_separate_entities();
         self.editor.build_overlays(&mut self.overlays);
+        let [ar, ag, ab] = self.editor.config.accent_color;
+        gpu.renderer.set_selection_highlight(
+            self.editor.active_selection_highlight_bounds(),
+            [ar as f32 / 255.0, ag as f32 / 255.0, ab as f32 / 255.0],
+            0.22,
+        );
         let egui_ctx = gpu.egui_state.egui_ctx();
         let obfuscate_tick = (egui_ctx.input(|i| i.time) * 14.0) as u64;
         let (sign_text_mesh, sign_has_obfuscated) =
