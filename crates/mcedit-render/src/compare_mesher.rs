@@ -1,15 +1,225 @@
 use crate::atlas::{LodColorTable, TextureAtlas};
 use crate::mesher::{
     ChunkNeighborSnapshot, LodTileOccupancy, MeshBucket, MeshOptions, PackedCubeQuad,
-    SectionMeshData, emit_box_all_faces, greedy_merge_2d, is_ore, mesh_chunk_full,
-    mesh_lod_overhead_tile, mesh_lod_voxel_tile, mesh_section_into, scale_rgb, shaded_color,
-    unit_face_corners,
+    SectionMeshData, greedy_merge_2d, is_ore, mesh_chunk_full, mesh_lod_overhead_tile,
+    mesh_lod_voxel_tile, mesh_section_into, scale_rgb, shaded_color, unit_face_corners,
 };
 use mcedit_core::{
-    BlockRegistry, BlockShape, BlockStateId, ChunkPos, CompareConfig, CompareViewMode, DiffKind,
-    Face, LodChunkSurface, LodChunkVoxels, classify_block_diff,
+    BlockMeta, BlockRegistry, BlockShape, BlockStateId, Chunk, ChunkPos, CompareConfig,
+    CompareViewMode, DiffKind, Face, LodChunkSurface, LodChunkVoxels, classify_block_diff,
 };
 use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Shifted 3x3 chunk neighborhood of World B aligned to a target World A chunk `target_pos`
+/// with arbitrary block offset `[dx, dy, dz]`.
+///
+/// For any target-chunk-local coordinate `(lx, wy, lz)` with `lx, lz in -1..=16`, the sampled
+/// World B coordinate is `(target_pos.cx()*16 + lx + dx, wy + dy, target_pos.cz()*16 + lz + dz)`.
+/// Because `sub_x = dx.rem_euclid(16)` is in `0..=15`, `lx + sub_x` is always in `-1..=31`,
+/// so every lookup falls strictly within `dx_c, dz_c in -1..=1` around `base_cp_b`.
+#[derive(Clone)]
+pub struct CompareWorldBSnapshot {
+    /// Indexed as `[(dz_c + 1) * 3 + (dx_c + 1)]` for `dx_c, dz_c in -1..=1`.
+    pub grid: [Option<Arc<Chunk>>; 9],
+    pub sub_x: i32,
+    pub sub_z: i32,
+    pub dy: i32,
+}
+
+impl CompareWorldBSnapshot {
+    #[inline]
+    fn needed_offsets(sub_x: i32, sub_z: i32) -> &'static [(i32, i32)] {
+        match (sub_x > 0, sub_z > 0) {
+            (false, false) => &[(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)],
+            (true, false) => &[(0, 0), (1, 0), (0, 1), (1, 1), (0, -1), (1, -1)],
+            (false, true) => &[(0, 0), (0, 1), (1, 0), (1, 1), (-1, 0), (-1, 1)],
+            (true, true) => &[(0, 0), (1, 0), (0, 1), (1, 1)],
+        }
+    }
+
+    /// Returns the exact World B chunk coordinates that can be sampled when meshing `target_pos`
+    /// with `block_offset` (4 to 6 chunks depending on X/Z sub-chunk alignment).
+    pub fn needed_chunks(target_pos: ChunkPos, block_offset: [i32; 3]) -> Vec<ChunkPos> {
+        let base_cx = target_pos.cx() + block_offset[0].div_euclid(16);
+        let base_cz = target_pos.cz() + block_offset[2].div_euclid(16);
+        let sub_x = block_offset[0].rem_euclid(16);
+        let sub_z = block_offset[2].rem_euclid(16);
+        Self::needed_offsets(sub_x, sub_z)
+            .iter()
+            .map(|&(dx_c, dz_c)| ChunkPos::new(base_cx + dx_c, base_cz + dz_c))
+            .collect()
+    }
+
+    /// Build a zero-offset / chunk-aligned snapshot from an existing `ChunkNeighborSnapshot`.
+    pub fn from_aligned(snap: ChunkNeighborSnapshot) -> Self {
+        let mut grid: [Option<Arc<Chunk>>; 9] = std::array::from_fn(|_| None);
+        grid[4] = Some(snap.center);
+        grid[5] = snap.east;
+        grid[3] = snap.west;
+        grid[7] = snap.south;
+        grid[1] = snap.north;
+        Self {
+            grid,
+            sub_x: 0,
+            sub_z: 0,
+            dy: 0,
+        }
+    }
+
+    /// Build a shifted World B snapshot for `target_pos` using a chunk fetcher.
+    /// Returns `None` if no World B chunks exist in the needed neighborhood.
+    pub fn from_fetcher(
+        target_pos: ChunkPos,
+        block_offset: [i32; 3],
+        mut fetch: impl FnMut(ChunkPos) -> Option<Arc<Chunk>>,
+    ) -> Option<Self> {
+        let base_cx = target_pos.cx() + block_offset[0].div_euclid(16);
+        let base_cz = target_pos.cz() + block_offset[2].div_euclid(16);
+        let sub_x = block_offset[0].rem_euclid(16);
+        let sub_z = block_offset[2].rem_euclid(16);
+        let mut grid: [Option<Arc<Chunk>>; 9] = std::array::from_fn(|_| None);
+        let mut any = false;
+        for &(dx_c, dz_c) in Self::needed_offsets(sub_x, sub_z) {
+            let chunk = fetch(ChunkPos::new(base_cx + dx_c, base_cz + dz_c));
+            if chunk.is_some() {
+                any = true;
+            }
+            grid[((dz_c + 1) as usize) * 3 + ((dx_c + 1) as usize)] = chunk;
+        }
+        any.then_some(Self {
+            grid,
+            sub_x,
+            sub_z,
+            dy: block_offset[1],
+        })
+    }
+
+    #[inline]
+    pub fn is_aligned(&self) -> bool {
+        self.sub_x == 0 && self.sub_z == 0 && self.dy == 0
+    }
+
+    #[inline]
+    pub fn aligned_center(&self) -> Option<&Arc<Chunk>> {
+        self.is_aligned().then(|| self.grid[4].as_ref()).flatten()
+    }
+
+    fn interior_chunks(&self) -> impl Iterator<Item = &Arc<Chunk>> {
+        let max_dx = if self.sub_x > 0 { 2 } else { 1 };
+        let max_dz = if self.sub_z > 0 { 2 } else { 1 };
+        (1..=max_dz)
+            .flat_map(move |dz_i| (1..=max_dx).map(move |dx_i| dz_i * 3 + dx_i))
+            .filter_map(|idx| self.grid[idx].as_ref())
+    }
+
+    /// True if at least one World B chunk overlaps the `0..16 x 0..16` interior of `target_pos`.
+    pub fn has_interior(&self) -> bool {
+        self.interior_chunks().next().is_some()
+    }
+
+    /// Convert an aligned snapshot back to a `ChunkNeighborSnapshot` for fast bypass meshing.
+    pub fn to_aligned_neighbor_snapshot(&self) -> Option<ChunkNeighborSnapshot> {
+        if !self.is_aligned() {
+            return None;
+        }
+        Some(ChunkNeighborSnapshot {
+            center: self.grid[4].as_ref()?.clone(),
+            east: self.grid[5].clone(),
+            west: self.grid[3].clone(),
+            south: self.grid[7].clone(),
+            north: self.grid[1].clone(),
+        })
+    }
+
+    #[inline]
+    fn resolve_local(&self, lx: i32, lz: i32) -> (Option<&Arc<Chunk>>, usize, usize) {
+        #[inline]
+        fn split_axis(v: i32) -> (usize, usize) {
+            if v < 0 {
+                (0, (v + 16) as usize)
+            } else if v >= 16 {
+                (2, (v - 16) as usize)
+            } else {
+                (1, v as usize)
+            }
+        }
+        let (dx_i, bx) = split_axis(lx + self.sub_x);
+        let (dz_i, bz) = split_axis(lz + self.sub_z);
+        (self.grid[dz_i * 3 + dx_i].as_ref(), bx, bz)
+    }
+
+    #[inline]
+    pub fn get_block(&self, lx: i32, wy: i32, lz: i32) -> BlockStateId {
+        let (chunk, bx, bz) = self.resolve_local(lx, lz);
+        chunk
+            .map(|c| c.get_block(bx, wy + self.dy, bz))
+            .unwrap_or(BlockStateId::AIR)
+    }
+
+    #[inline]
+    pub fn get_light(&self, lx: i32, wy: i32, lz: i32) -> u8 {
+        let (Some(c), bx, bz) = self.resolve_local(lx, lz) else {
+            return 15;
+        };
+        let wy_b = wy + self.dy;
+        if wy_b >= c.max_y() {
+            return 15;
+        }
+        if wy_b < c.min_y() {
+            return 4;
+        }
+        let sl = c.get_sky_light(bx, wy_b, bz);
+        let bl = c.get_block_light(bx, wy_b, bz);
+        sl.max(bl).clamp(4, 15)
+    }
+
+    /// Insert all World A section Y coordinates that receive non-empty blocks from overlapping B chunks.
+    pub fn collect_target_section_ys(&self, out: &mut BTreeSet<i32>) {
+        for c in self.interior_chunks() {
+            for (&sy_b, sec) in &c.sections {
+                if !sec.is_all_air() {
+                    let y_lo = sy_b * 16 - self.dy;
+                    out.insert(y_lo.div_euclid(16));
+                    out.insert((y_lo + 15).div_euclid(16));
+                }
+            }
+        }
+    }
+
+    /// Fast check whether World B has no non-air blocks anywhere inside target section `sy`.
+    pub fn section_is_all_air(&self, sy: i32) -> bool {
+        let sy_b0 = (sy * 16 + self.dy).div_euclid(16);
+        let sy_b1 = (sy * 16 + 15 + self.dy).div_euclid(16);
+        for c in self.interior_chunks() {
+            if c.sections.get(&sy_b0).is_some_and(|s| !s.is_all_air()) {
+                return false;
+            }
+            if sy_b1 != sy_b0 && c.sections.get(&sy_b1).is_some_and(|s| !s.is_all_air()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn emit_box_all_faces_lit(
+    light: u8,
+    min: [f32; 3],
+    max: [f32; 3],
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+    alpha: u8,
+) {
+    let eff_light = light.max(10);
+    for face in Face::ALL {
+        let color = shaded_color(meta, face, eff_light, alpha);
+        let uv = TextureAtlas::tile_uv(meta.face_tiles[face.index()]);
+        let corners = unit_face_corners(face, min, max);
+        bucket.push_quad(corners, uv, color);
+    }
+}
 
 /// Slot codes used during LOD 0 compare meshing.
 const SLOT_NONE: u8 = 0;
@@ -101,7 +311,7 @@ fn resolve_slot_and_block(
 pub fn mesh_chunk_compare(
     target_pos: ChunkPos,
     snap_a: Option<&ChunkNeighborSnapshot>,
-    snap_b: Option<&ChunkNeighborSnapshot>,
+    snap_b: Option<&CompareWorldBSnapshot>,
     reg: &BlockRegistry,
     opts: MeshOptions,
     cmp: CompareConfig,
@@ -116,9 +326,10 @@ pub fn mesh_chunk_compare(
     }
     if cmp.view_mode == CompareViewMode::OnlyWorldB
         && let Some(sb) = snap_b
-        && sb.center.pos == target_pos
+        && let Some(aligned_b) = sb.to_aligned_neighbor_snapshot()
+        && aligned_b.center.pos == target_pos
     {
-        return mesh_chunk_full(sb, reg, opts);
+        return mesh_chunk_full(&aligned_b, reg, opts);
     }
 
     let mut out = SectionMeshData::default();
@@ -129,9 +340,7 @@ pub fn mesh_chunk_compare(
         }
     }
     if let Some(sb) = snap_b {
-        for &sy in sb.center.sections.keys() {
-            section_ys.insert(sy);
-        }
+        sb.collect_target_section_ys(&mut section_ys);
     }
 
     // Disable underground cave culling when hide_matching is active so underground diffs show up.
@@ -141,10 +350,11 @@ pub fn mesh_chunk_compare(
     }
 
     for sy in section_ys {
-        // O(1) fast path for byte-identical sections in Diff mode
+        // O(1) fast path for byte-identical sections in Diff mode when chunk-aligned
         if cmp.view_mode == CompareViewMode::Diff
             && let (Some(sa), Some(sb)) = (snap_a, snap_b)
-            && let (Some(sec_a), Some(sec_b)) = (sa.center.sections.get(&sy), sb.center.sections.get(&sy))
+            && let Some(center_b) = sb.aligned_center()
+            && let (Some(sec_a), Some(sec_b)) = (sa.center.sections.get(&sy), center_b.sections.get(&sy))
             && sec_a.palette == sec_b.palette
             && sec_a.indices == sec_b.indices
             && sa.center.pos == target_pos
@@ -166,7 +376,7 @@ pub fn mesh_chunk_compare(
 fn mesh_section_compare_into(
     target_pos: ChunkPos,
     snap_a: Option<&ChunkNeighborSnapshot>,
-    snap_b: Option<&ChunkNeighborSnapshot>,
+    snap_b: Option<&CompareWorldBSnapshot>,
     sy: i32,
     reg: &BlockRegistry,
     opts: MeshOptions,
@@ -174,12 +384,14 @@ fn mesh_section_compare_into(
     out: &mut SectionMeshData,
 ) {
     let sec_a = snap_a.and_then(|s| s.center.sections.get(&sy));
-    let sec_b = snap_b.and_then(|s| s.center.sections.get(&sy));
     let a_empty = sec_a.is_none_or(|s| s.is_all_air());
-    let b_empty = sec_b.is_none_or(|s| s.is_all_air());
+    let b_empty = snap_b.is_none_or(|s| s.section_is_all_air(sy));
     if a_empty && b_empty {
         return;
     }
+
+    let aligned_sec_b = snap_b.and_then(|s| s.aligned_center()).and_then(|c| c.sections.get(&sy));
+    let b_is_aligned = snap_b.is_some_and(|s| s.is_aligned());
 
     let base_y = sy * 16;
     let cx_off = (target_pos.cx() * 16) as f32;
@@ -194,11 +406,22 @@ fn mesh_section_compare_into(
 
     for ly in 0..16usize {
         let y_off = ly << 8;
+        let wy = base_y + ly as i32;
         for lz in 0..16usize {
             let yz_off = y_off | (lz << 4);
             for lx in 0..16usize {
                 let a_id = sec_a.map(|s| s.get_block(lx, ly, lz)).unwrap_or(BlockStateId::AIR);
-                let b_id = sec_b.map(|s| s.get_block(lx, ly, lz)).unwrap_or(BlockStateId::AIR);
+                let b_id = if b_empty {
+                    BlockStateId::AIR
+                } else if b_is_aligned {
+                    aligned_sec_b
+                        .map(|s| s.get_block(lx, ly, lz))
+                        .unwrap_or(BlockStateId::AIR)
+                } else {
+                    snap_b
+                        .map(|s| s.get_block(lx as i32, wy, lz as i32))
+                        .unwrap_or(BlockStateId::AIR)
+                };
                 if a_id == BlockStateId::AIR && b_id == BlockStateId::AIR {
                     continue;
                 }
@@ -517,11 +740,6 @@ fn mesh_section_compare_into(
     }
 
     // 3. Non-cube blocks (stairs, slabs, fences, plants, torches, doors, etc.)
-    let fallback_snap = snap_a.or(snap_b);
-    let Some(ref_snap) = fallback_snap else {
-        return;
-    };
-
     for ly in 0..16usize {
         let wy = base_y + ly as i32;
         for lz in 0..16usize {
@@ -547,11 +765,7 @@ fn mesh_section_compare_into(
                     continue;
                 }
 
-                let active_snap = if slot == SLOT_ONLY_B_GRAY {
-                    snap_b.unwrap_or(ref_snap)
-                } else {
-                    snap_a.unwrap_or(ref_snap)
-                };
+                let block_light = get_light(lx as i32, ly as i32, lz as i32, slot);
                 let bucket: &mut MeshBucket = match slot {
                     SLOT_MISMATCH_RED => &mut out.diff_red,
                     SLOT_ONLY_A_GRAY => &mut out.diff_gray_a,
@@ -577,17 +791,13 @@ fn mesh_section_compare_into(
                         let is_top = state.properties.get("half").is_some_and(|v| v == "top")
                             || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
                         let (y0, y1) = if is_top { (0.5, 1.0) } else { (0.0, 0.5) };
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx, by + y0, bz],
                             [bx + 1.0, by + y1, bz + 1.0],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     BlockShape::Stairs => {
@@ -603,17 +813,13 @@ fn mesh_section_compare_into(
                         } else {
                             (0.0, 0.5, 0.5, 1.0)
                         };
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx, by + base_y0, bz],
                             [bx + 1.0, by + base_y1, bz + 1.0],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                         let (sx0, sz0, sx1, sz1) = match facing {
                             "east" => (0.5, 0.0, 1.0, 1.0),
@@ -621,22 +827,17 @@ fn mesh_section_compare_into(
                             "south" => (0.0, 0.5, 1.0, 1.0),
                             _ => (0.0, 0.0, 1.0, 0.5),
                         };
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx + sx0, by + step_y0, bz + sz0],
                             [bx + sx1, by + step_y1, bz + sz1],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     BlockShape::CrossPlant => {
-                        let light = active_snap.get_light(lx as i32, wy, lz as i32);
-                        let col = shaded_color(meta, Face::Up, light, 255);
+                        let col = shaded_color(meta, Face::Up, block_light, 255);
                         let uv = TextureAtlas::tile_uv(meta.face_tiles[0]);
                         bucket.push_quad(
                             [
@@ -660,31 +861,23 @@ fn mesh_section_compare_into(
                         );
                     }
                     BlockShape::Torch => {
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx + 0.4375, by, bz + 0.4375],
                             [bx + 0.5625, by + 0.625, bz + 0.5625],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     BlockShape::Fence | BlockShape::FenceGate => {
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx + 0.375, by, bz + 0.375],
                             [bx + 0.625, by + 1.0, bz + 0.625],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     BlockShape::SnowLayer => {
@@ -692,49 +885,37 @@ fn mesh_section_compare_into(
                             .legacy_id
                             .map(|(_, d)| ((d & 7) + 1) as f32 / 8.0)
                             .unwrap_or(0.125);
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx, by, bz],
                             [bx + 1.0, by + layers, bz + 1.0],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     BlockShape::Carpet
                     | BlockShape::Rail
                     | BlockShape::Redstone
                     | BlockShape::PressurePlate => {
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx, by, bz],
                             [bx + 1.0, by + 0.0625, bz + 1.0],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                     _ => {
                         // Doors, trapdoors, panes, beds, signs, buttons, etc.
-                        emit_box_all_faces(
-                            active_snap,
-                            lx as i32,
-                            wy,
-                            lz as i32,
+                        emit_box_all_faces_lit(
+                            block_light,
                             [bx + 0.0625, by, bz + 0.0625],
                             [bx + 0.9375, by + 0.875, bz + 0.9375],
                             meta,
                             bucket,
                             255,
-                            None,
                         );
                     }
                 }
@@ -807,18 +988,34 @@ pub fn mesh_lod_voxel_tile_compare(
     if cmp.view_mode == CompareViewMode::OnlyWorldA {
         return mesh_lod_voxel_tile(rx8, rz8, chunks_a, step, palette, min_y);
     }
-    if cmp.view_mode == CompareViewMode::OnlyWorldB {
+    if cmp.view_mode == CompareViewMode::OnlyWorldB && cmp.block_offset == [0, 0, 0] {
         return mesh_lod_voxel_tile(rx8, rz8, chunks_b, step, palette, min_y);
     }
 
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::LodVoxelMesh);
     let step = if step <= 2 { 2u8 } else { 4u8 };
     let s = step as usize;
+    let s_i = step as i32;
     let chunk_xz = 16 / s;
     let grid_xz = 128 / s;
+    let [off_x, off_y, off_z] = cmp.block_offset;
 
-    let max_y_a = chunks_a.iter().map(|c| c.populated_y_cells).max().unwrap_or(0);
-    let max_y_b = chunks_b.iter().map(|c| c.populated_y_cells).max().unwrap_or(0);
+    let max_y_a = chunks_a
+        .iter()
+        .map(|c| {
+            let end_y = c.min_y + (c.populated_y_cells as i32) * s_i;
+            ((end_y - min_y).max(0) + s_i - 1) as usize / s
+        })
+        .max()
+        .unwrap_or(0);
+    let max_y_b = chunks_b
+        .iter()
+        .map(|c| {
+            let end_y = c.min_y + (c.populated_y_cells as i32) * s_i - off_y;
+            ((end_y - min_y).max(0) + s_i - 1) as usize / s
+        })
+        .max()
+        .unwrap_or(0);
     let max_y_cells = max_y_a.max(max_y_b);
 
     let mut occ = LodTileOccupancy::new_empty(rx8, rz8, step, min_y, max_y_cells);
@@ -830,42 +1027,53 @@ pub fn mesh_lod_voxel_tile_compare(
     let total_cells = max_y_cells * grid_xz * grid_xz;
     let mut grid_a = vec![BlockStateId::AIR; total_cells];
     let mut grid_b = vec![BlockStateId::AIR; total_cells];
-    let origin_cx = rx8 * 8;
-    let origin_cz = rz8 * 8;
+    let origin_wx = rx8 * 128;
+    let origin_wz = rz8 * 128;
 
-    let fill_grid = |chunks: &[LodChunkVoxels], dst: &mut [BlockStateId]| {
+    let fill_grid = |chunks: &[LodChunkVoxels], dst: &mut [BlockStateId], shift: [i32; 3]| {
         for chunk in chunks {
-            let rel_cx = chunk.pos.cx() - origin_cx;
-            let rel_cz = chunk.pos.cz() - origin_cz;
-            if !(0..8).contains(&rel_cx) || !(0..8).contains(&rel_cz) || chunk.xz_cells != chunk_xz {
+            if chunk.xz_cells != chunk_xz {
                 continue;
             }
-            let gx_base = (rel_cx as usize) * chunk_xz;
-            let gz_base = (rel_cz as usize) * chunk_xz;
-            let cy_limit = chunk.populated_y_cells.min(max_y_cells);
-            let y_shift = ((chunk.min_y - min_y) / (step as i32)) as isize;
-            for cy in 0..cy_limit {
+            let gx_base = (chunk.pos.cx() * 16 - shift[0] - origin_wx).div_euclid(s_i) as isize;
+            let gz_base = (chunk.pos.cz() * 16 - shift[2] - origin_wz).div_euclid(s_i) as isize;
+            if gx_base + chunk_xz as isize <= 0
+                || gx_base >= grid_xz as isize
+                || gz_base + chunk_xz as isize <= 0
+                || gz_base >= grid_xz as isize
+            {
+                continue;
+            }
+            let y_shift = (chunk.min_y - shift[1] - min_y).div_euclid(s_i) as isize;
+            for cy in 0..chunk.populated_y_cells {
                 let dst_cy = cy as isize + y_shift;
                 if dst_cy < 0 || dst_cy >= max_y_cells as isize {
                     continue;
                 }
                 let dst_cy = dst_cy as usize;
                 for cz in 0..chunk_xz {
-                    let gz = gz_base + cz;
-                    let dst_row = (dst_cy * grid_xz + gz) * grid_xz + gx_base;
+                    let gz = gz_base + cz as isize;
+                    if gz < 0 || gz >= grid_xz as isize {
+                        continue;
+                    }
+                    let dst_row = (dst_cy * grid_xz + gz as usize) * grid_xz;
                     let src_row = (cy * chunk_xz + cz) * chunk_xz;
                     for cx in 0..chunk_xz {
+                        let gx = gx_base + cx as isize;
+                        if gx < 0 || gx >= grid_xz as isize {
+                            continue;
+                        }
                         let b = chunk.cells[src_row + cx];
                         if b != BlockStateId::AIR {
-                            dst[dst_row + cx] = b;
+                            dst[dst_row + gx as usize] = b;
                         }
                     }
                 }
             }
         }
     };
-    fill_grid(chunks_a, &mut grid_a);
-    fill_grid(chunks_b, &mut grid_b);
+    fill_grid(chunks_a, &mut grid_a, [0, 0, 0]);
+    fill_grid(chunks_b, &mut grid_b, [off_x, off_y, off_z]);
 
     let hide_barriers = mcedit_core::hide_barriers();
     let mut resolved_id = vec![BlockStateId::AIR; total_cells];
@@ -1100,7 +1308,7 @@ pub fn mesh_lod_overhead_tile_compare(
     if cmp.view_mode == CompareViewMode::OnlyWorldA {
         return mesh_lod_overhead_tile(rx8, rz8, surfs_a, step, palette, min_y, max_y);
     }
-    if cmp.view_mode == CompareViewMode::OnlyWorldB {
+    if cmp.view_mode == CompareViewMode::OnlyWorldB && cmp.block_offset == [0, 0, 0] {
         return mesh_lod_overhead_tile(rx8, rz8, surfs_b, step, palette, min_y, max_y);
     }
 
@@ -1116,58 +1324,61 @@ pub fn mesh_lod_overhead_tile_compare(
         _ => 4usize,
     };
     let grid_n = 128 / step;
-    let sub_n = 16 / step;
-    let origin_cx = rx8 * 8;
-    let origin_cz = rz8 * 8;
+    let origin_wx = rx8 * 128;
+    let origin_wz = rz8 * 128;
+    let [off_x, off_y, off_z] = cmp.block_offset;
 
-    let sample_grid = |surfs: &[LodChunkSurface]| -> (Vec<i32>, Vec<BlockStateId>, Vec<[u8; 4]>) {
+    let sample_grid = |surfs: &[LodChunkSurface],
+                       shift: [i32; 3]|
+     -> (Vec<i32>, Vec<BlockStateId>, Vec<[u8; 4]>) {
         let mut heights = vec![i32::MIN; grid_n * grid_n];
         let mut blocks = vec![BlockStateId::AIR; grid_n * grid_n];
         let mut colors = vec![[0u8; 4]; grid_n * grid_n];
         for surf in surfs {
-            let rel_cx = surf.pos.cx() - origin_cx;
-            let rel_cz = surf.pos.cz() - origin_cz;
-            if !(0..8).contains(&rel_cx) || !(0..8).contains(&rel_cz) {
+            let chunk_tx0 = surf.pos.cx() * 16 - shift[0] - origin_wx;
+            let chunk_tz0 = surf.pos.cz() * 16 - shift[2] - origin_wz;
+            if chunk_tx0 + 16 <= 0 || chunk_tx0 >= 128 || chunk_tz0 + 16 <= 0 || chunk_tz0 >= 128 {
                 continue;
             }
-            let gx_base = (rel_cx as usize) * sub_n;
-            let gz_base = (rel_cz as usize) * sub_n;
-            for sz in 0..sub_n {
-                for sx in 0..sub_n {
-                    let mut best_h = i32::MIN;
-                    let mut best_b = BlockStateId::AIR;
-                    let mut best_c = [0u8; 4];
-                    for dz in 0..step {
-                        let lz = sz * step + dz;
-                        for dx in 0..step {
-                            let lx = sx * step + dx;
-                            let idx = (lz << 4) | lx;
-                            let h = surf.heights[idx];
-                            if h > best_h {
-                                best_h = h;
-                                best_b = surf.blocks[idx];
-                                best_c = if best_b != BlockStateId::AIR {
-                                    let c = palette.get_with_reg(best_b, reg).face_colors
-                                        [Face::Up.index()];
-                                    [c[0], c[1], c[2], 255]
-                                } else {
-                                    surf.colors[idx]
-                                };
-                            }
-                        }
+            for lz in 0..16usize {
+                let tz = chunk_tz0 + lz as i32;
+                if !(0..128).contains(&tz) {
+                    continue;
+                }
+                let gz = (tz as usize) / step;
+                let row = gz * grid_n;
+                for lx in 0..16usize {
+                    let tx = chunk_tx0 + lx as i32;
+                    if !(0..128).contains(&tx) {
+                        continue;
                     }
-                    let gidx = (gz_base + sz) * grid_n + (gx_base + sx);
-                    heights[gidx] = best_h;
-                    blocks[gidx] = best_b;
-                    colors[gidx] = best_c;
+                    let idx = (lz << 4) | lx;
+                    let raw_h = surf.heights[idx];
+                    if raw_h == i32::MIN {
+                        continue;
+                    }
+                    let h = raw_h - shift[1];
+                    let gx = (tx as usize) / step;
+                    let gidx = row + gx;
+                    if h > heights[gidx] {
+                        let b = surf.blocks[idx];
+                        heights[gidx] = h;
+                        blocks[gidx] = b;
+                        colors[gidx] = if b != BlockStateId::AIR {
+                            let c = palette.get_with_reg(b, reg).face_colors[Face::Up.index()];
+                            [c[0], c[1], c[2], 255]
+                        } else {
+                            surf.colors[idx]
+                        };
+                    }
                 }
             }
         }
         (heights, blocks, colors)
     };
 
-    let (ha, ba, ca) = sample_grid(surfs_a);
-    let (hb, bb, cb) = sample_grid(surfs_b);
+    let (ha, ba, ca) = sample_grid(surfs_a, [0, 0, 0]);
+    let (hb, bb, cb) = sample_grid(surfs_b, [off_x, off_y, off_z]);
 
     let total_h = (max_y - min_y).max(1) as f32;
     let mut final_h = vec![i32::MIN; grid_n * grid_n];
@@ -1179,40 +1390,48 @@ pub fn mesh_lod_overhead_tile_compare(
         if !a_ok && !b_ok {
             continue;
         }
-        let (h, base_c, slot) = match (a_ok, b_ok) {
-            (true, false) => {
-                if cmp.show_only_a {
-                    (ha[idx], ca[idx], SLOT_ONLY_A_GRAY)
-                } else if cmp.hide_matching {
-                    continue;
-                } else {
-                    (ha[idx], ca[idx], SLOT_MATCH)
-                }
+        let (h, base_c, slot) = if cmp.view_mode == CompareViewMode::OnlyWorldB {
+            if b_ok {
+                (hb[idx], cb[idx], SLOT_MATCH)
+            } else {
+                continue;
             }
-            (false, true) => {
-                if cmp.show_only_b {
-                    (hb[idx], cb[idx], SLOT_ONLY_B_GRAY)
-                } else {
-                    continue;
+        } else {
+            match (a_ok, b_ok) {
+                (true, false) => {
+                    if cmp.show_only_a {
+                        (ha[idx], ca[idx], SLOT_ONLY_A_GRAY)
+                    } else if cmp.hide_matching {
+                        continue;
+                    } else {
+                        (ha[idx], ca[idx], SLOT_MATCH)
+                    }
                 }
-            }
-            (true, true) => {
-                let same = ha[idx] == hb[idx]
-                    && reg.matches(ba[idx], bb[idx], cmp.ignore_properties);
-                if same {
-                    if cmp.hide_matching {
+                (false, true) => {
+                    if cmp.show_only_b {
+                        (hb[idx], cb[idx], SLOT_ONLY_B_GRAY)
+                    } else {
                         continue;
                     }
-                    (ha[idx], ca[idx], SLOT_MATCH)
-                } else if cmp.show_mismatch {
-                    (ha[idx].max(hb[idx]), ca[idx], SLOT_MISMATCH_RED)
-                } else if cmp.hide_matching {
-                    continue;
-                } else {
-                    (ha[idx], ca[idx], SLOT_MATCH)
                 }
+                (true, true) => {
+                    let same = ha[idx] == hb[idx]
+                        && reg.matches(ba[idx], bb[idx], cmp.ignore_properties);
+                    if same {
+                        if cmp.hide_matching {
+                            continue;
+                        }
+                        (ha[idx], ca[idx], SLOT_MATCH)
+                    } else if cmp.show_mismatch {
+                        (ha[idx].max(hb[idx]), ca[idx], SLOT_MISMATCH_RED)
+                    } else if cmp.hide_matching {
+                        continue;
+                    } else {
+                        (ha[idx], ca[idx], SLOT_MATCH)
+                    }
+                }
+                (false, false) => continue,
             }
-            (false, false) => continue,
         };
         let shade = 0.55 + ((h - min_y) as f32 / total_h).clamp(0.0, 1.0) * 0.45;
         let shaded = scale_rgb(base_c, shade);

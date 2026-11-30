@@ -77,6 +77,23 @@ impl CompareWorld {
             .is_some_and(|set| set.contains(&pos))
     }
 
+    pub fn any_chunk_overlapping_a(
+        &self,
+        dim: DimensionId,
+        cp_a: ChunkPos,
+        cfg: &CompareConfig,
+    ) -> bool {
+        let (min_bx, max_bx, min_bz, max_bz) = cfg.world_b_chunk_bounds_for_a(cp_a);
+        for bz in min_bz..=max_bz {
+            for bx in min_bx..=max_bx {
+                if self.chunk_exists(dim, ChunkPos::new(bx, bz)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn chunk_count(&self, dim: DimensionId) -> usize {
         self.known_chunks.get(&dim).map_or(0, |s| s.len())
     }
@@ -456,28 +473,61 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
             lod_remesh_needed = true;
         }
 
-        // Optional chunk alignment offset
-        egui::CollapsingHeader::new("Alignment Offset (Chunks)")
-            .default_open(editor.compare.config.chunk_offset != (0, 0))
+        // Block-level alignment offset (with quick ±16 chunk nudges)
+        egui::CollapsingHeader::new("Alignment Offset (Blocks)")
+            .default_open(editor.compare.config.block_offset != [0, 0, 0])
             .show(ui, |ui| {
+                let off = &mut editor.compare.config.block_offset;
                 ui.horizontal(|ui| {
-                    ui.label("dCX:");
+                    ui.label("X:");
                     remesh_needed |= ui
                         .add(
-                            egui::DragValue::new(&mut editor.compare.config.chunk_offset.0)
-                                .speed(0.2),
+                            egui::DragValue::new(&mut off[0])
+                                .speed(0.2)
+                                .range(-30_000_000..=30_000_000),
                         )
                         .changed();
-                    ui.label("dCZ:");
+                    ui.label("Y:");
+                    remesh_needed |= ui
+                        .add(egui::DragValue::new(&mut off[1]).speed(0.2).range(-4096..=4096))
+                        .changed();
+                    ui.label("Z:");
                     remesh_needed |= ui
                         .add(
-                            egui::DragValue::new(&mut editor.compare.config.chunk_offset.1)
-                                .speed(0.2),
+                            egui::DragValue::new(&mut off[2])
+                                .speed(0.2)
+                                .range(-30_000_000..=30_000_000),
                         )
                         .changed();
-                    if editor.compare.config.chunk_offset != (0, 0) && ui.button("Reset").clicked()
-                    {
-                        editor.compare.config.chunk_offset = (0, 0);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Chunk X:").small().color(Color32::from_gray(180)));
+                    if ui.small_button("-16").clicked() {
+                        off[0] = off[0].saturating_sub(16);
+                        remesh_needed = true;
+                    }
+                    if ui.small_button("+16").clicked() {
+                        off[0] = off[0].saturating_add(16);
+                        remesh_needed = true;
+                    }
+                    ui.label(RichText::new("Z:").small().color(Color32::from_gray(180)));
+                    if ui.small_button("-16").clicked() {
+                        off[2] = off[2].saturating_sub(16);
+                        remesh_needed = true;
+                    }
+                    if ui.small_button("+16").clicked() {
+                        off[2] = off[2].saturating_add(16);
+                        remesh_needed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Samples B at A + (X, Y, Z)")
+                            .small()
+                            .color(Color32::from_gray(155)),
+                    );
+                    if *off != [0, 0, 0] && ui.small_button("Reset").clicked() {
+                        *off = [0, 0, 0];
                         remesh_needed = true;
                     }
                 });
@@ -496,8 +546,22 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldRen
     ui.label(RichText::new("Cursor Block Diff").strong());
     if let Some(hit) = editor.hover_hit {
         let bp = hit.block_pos;
+        let off = editor.compare.config.block_offset;
+        let pos_label = if off == [0, 0, 0] {
+            format!("Pos: ({}, {}, {})", bp.x, bp.y, bp.z)
+        } else {
+            format!(
+                "A: ({}, {}, {})  B: ({}, {}, {})",
+                bp.x,
+                bp.y,
+                bp.z,
+                bp.x + off[0],
+                bp.y + off[1],
+                bp.z + off[2]
+            )
+        };
         ui.label(
-            RichText::new(format!("Pos: ({}, {}, {})", bp.x, bp.y, bp.z))
+            RichText::new(pos_label)
                 .small()
                 .color(Color32::from_gray(180)),
         );
@@ -646,7 +710,7 @@ mod tests {
             DimensionId::Overworld,
             cmp_world.format.as_ref(),
             sel,
-            (0, 0),
+            [0, 0, 0],
             true,
             false,
             &mut tx,
@@ -671,6 +735,94 @@ mod tests {
         );
         assert!(!world_a.chunk_exists(DimensionId::Overworld, ChunkPos::new(1, 0)));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compare_copy_b_to_a_with_subchunk_block_offset() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("mcedit_compare_subchunk_{nanos}"));
+        let dir_a = base.join("world_a");
+        let dir_b = base.join("world_b");
+
+        let reg_arc = Arc::new(RwLock::new(BlockRegistry::with_pre113_defaults()));
+        let (stone, gold) = {
+            let reg = reg_arc.read();
+            (
+                reg.find_by_legacy(1, 0).unwrap(),
+                reg.find_by_legacy(41, 0).unwrap(),
+            )
+        };
+
+        // World A: chunk (0, 0) with stone at (15, 64, 15)
+        let fmt_a = {
+            let reg = reg_arc.read();
+            AnvilPost113Format::create_new(&dir_a, "WorldA", 1, 1, IVec3::new(0, 64, 0), 3700, &reg)
+                .unwrap()
+        };
+        let mut world_a = World::open(Box::new(fmt_a), reg_arc.clone(), 16).unwrap();
+        let mut ca = Chunk::new(ChunkPos::new(0, 0), -4, 19);
+        ca.set_block(15, 64, 15, stone);
+        world_a.insert_chunk(DimensionId::Overworld, ca);
+        world_a.save_all().unwrap();
+
+        // World B: chunk (1, 1) with gold + a block entity at B(17, 66, 16)
+        // With block_offset = [2, 2, 1], B(17, 66, 16) aligns to A(15, 64, 15)!
+        let fmt_b_init = {
+            let reg = reg_arc.read();
+            AnvilPost113Format::create_new(&dir_b, "WorldB", 2, 2, IVec3::new(0, 64, 0), 3700, &reg)
+                .unwrap()
+        };
+        {
+            let mut wb_init = World::open(Box::new(fmt_b_init), reg_arc.clone(), 8).unwrap();
+            let mut cb11 = Chunk::new(ChunkPos::new(1, 1), -4, 19);
+            cb11.set_block(1, 66, 0, gold);
+            let mut be = mcedit_nbt::NbtCompound::new();
+            be.insert("id", "minecraft:chest");
+            be.insert("x", 17i32);
+            be.insert("y", 66i32);
+            be.insert("z", 16i32);
+            cb11.block_entities.push(be);
+            wb_init.insert_chunk(DimensionId::Overworld, cb11);
+            wb_init.save_all().unwrap();
+        }
+
+        let cmp_world = CompareWorld::open_readonly(&dir_b, &reg_arc).unwrap();
+        let sel = BoundingBox::from_corners_inclusive(IVec3::new(15, 64, 15), IVec3::new(15, 64, 15));
+        let mut tx = EditTransaction::new("Copy shifted B", DimensionId::Overworld, Some(sel));
+        let changed = copy_from_format_in_box(
+            &mut world_a,
+            DimensionId::Overworld,
+            cmp_world.format.as_ref(),
+            sel,
+            [2, 2, 1],
+            true,
+            false,
+            &mut tx,
+        );
+        assert_eq!(changed, 1);
+        tx.commit(&mut world_a);
+
+        assert_eq!(
+            world_a.get_block(DimensionId::Overworld, IVec3::new(15, 64, 15)),
+            gold
+        );
+        let chunk_a = world_a
+            .get_loaded_chunk(DimensionId::Overworld, ChunkPos::new(0, 0))
+            .unwrap();
+        assert_eq!(chunk_a.block_entities.len(), 1);
+        assert_eq!(chunk_a.block_entities[0].get_int("x"), Some(15));
+        assert_eq!(chunk_a.block_entities[0].get_int("y"), Some(64));
+        assert_eq!(chunk_a.block_entities[0].get_int("z"), Some(15));
+
+        world_a.undo();
+        assert_eq!(
+            world_a.get_block(DimensionId::Overworld, IVec3::new(15, 64, 15)),
+            stone
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

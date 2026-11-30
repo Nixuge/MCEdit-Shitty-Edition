@@ -1,4 +1,5 @@
 use crate::block::{BlockRegistry, BlockStateId};
+use crate::math::ChunkPos;
 
 /// Per-block diff classification between World A (active) and World B (comparison reference).
 #[repr(u8)]
@@ -47,8 +48,9 @@ pub struct CompareConfig {
     pub only_a_alpha: f32,
     /// Surface opacity of Only-in-B ghost blocks (`0.15..=1.0`).
     pub only_b_alpha: f32,
-    /// Optional chunk offset applied when sampling World B (`cp_b = cp_a + chunk_offset`).
-    pub chunk_offset: (i32, i32),
+    /// Block-level alignment offset `[dx, dy, dz]` applied when sampling World B:
+    /// World A block `(x, y, z)` is compared against World B block `(x + dx, y + dy, z + dz)`.
+    pub block_offset: [i32; 3],
 }
 
 impl Default for CompareConfig {
@@ -64,7 +66,7 @@ impl Default for CompareConfig {
             overlay_strength: 0.55,
             only_a_alpha: 0.85,
             only_b_alpha: 0.62,
-            chunk_offset: (0, 0),
+            block_offset: [0, 0, 0],
         }
     }
 }
@@ -79,6 +81,32 @@ impl CompareConfig {
             self.only_b_alpha.clamp(0.10, 1.0),
             0.0,
         ]
+    }
+
+    /// Inclusive `(min_bx, max_bx, min_bz, max_bz)` range of World B chunks overlapping World A chunk `cp_a`.
+    #[inline]
+    pub fn world_b_chunk_bounds_for_a(&self, cp_a: ChunkPos) -> (i32, i32, i32, i32) {
+        let wx0 = cp_a.cx() * 16 + self.block_offset[0];
+        let wz0 = cp_a.cz() * 16 + self.block_offset[2];
+        (
+            wx0.div_euclid(16),
+            (wx0 + 15).div_euclid(16),
+            wz0.div_euclid(16),
+            (wz0 + 15).div_euclid(16),
+        )
+    }
+
+    /// Inclusive `(min_ax, max_ax, min_az, max_az)` range of World A chunks overlapped by World B chunk `cp_b`.
+    #[inline]
+    pub fn world_a_chunk_bounds_for_b(&self, cp_b: ChunkPos) -> (i32, i32, i32, i32) {
+        let wx0 = cp_b.cx() * 16 - self.block_offset[0];
+        let wz0 = cp_b.cz() * 16 - self.block_offset[2];
+        (
+            wx0.div_euclid(16),
+            (wx0 + 15).div_euclid(16),
+            wz0.div_euclid(16),
+            (wz0 + 15).div_euclid(16),
+        )
     }
 }
 

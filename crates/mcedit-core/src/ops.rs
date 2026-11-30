@@ -614,7 +614,7 @@ pub fn copy_from_format_in_box(
     dim: DimensionId,
     format_b: &dyn crate::format::WorldFormat,
     box_: BoundingBox,
-    chunk_offset: (i32, i32),
+    block_offset: [i32; 3],
     only_differing: bool,
     ignore_properties: bool,
     tx: &mut EditTransaction,
@@ -633,19 +633,40 @@ pub fn copy_from_format_in_box(
     let max_sec_y = world_a.format.max_section_y();
     let chunks: Vec<ChunkPos> = clamped.iter_chunks().collect();
     let mut changed = 0u64;
-    let dx_blocks = chunk_offset.0 * 16;
-    let dz_blocks = chunk_offset.1 * 16;
+    let [dx, dy, dz] = block_offset;
+    let mut b_cache: ahash::AHashMap<ChunkPos, Option<Chunk>> = ahash::AHashMap::new();
 
     for cp_a in chunks {
-        let cp_b = ChunkPos::new(cp_a.cx() + chunk_offset.0, cp_a.cz() + chunk_offset.1);
-        let chunk_b = format_b
-            .load_chunk_with_registry(dim, cp_b, &world_a.registry)
-            .ok()
-            .flatten();
+        let origin = cp_a.world_origin();
+        let x0 = (clamped.min.x - origin.x).clamp(0, 15) as usize;
+        let x1 = (clamped.max.x - 1 - origin.x).clamp(0, 15) as usize;
+        let z0 = (clamped.min.z - origin.z).clamp(0, 15) as usize;
+        let z1 = (clamped.max.z - 1 - origin.z).clamp(0, 15) as usize;
+
+        let min_bx = (origin.x + x0 as i32 + dx).div_euclid(16);
+        let max_bx = (origin.x + x1 as i32 + dx).div_euclid(16);
+        let min_bz = (origin.z + z0 as i32 + dz).div_euclid(16);
+        let max_bz = (origin.z + z1 as i32 + dz).div_euclid(16);
+
+        let mut any_b_present = false;
+        for bz in min_bz..=max_bz {
+            for bx in min_bx..=max_bx {
+                let cp_b = ChunkPos::new(bx, bz);
+                let entry = b_cache.entry(cp_b).or_insert_with(|| {
+                    format_b
+                        .load_chunk_with_registry(dim, cp_b, &world_a.registry)
+                        .ok()
+                        .flatten()
+                });
+                if entry.is_some() {
+                    any_b_present = true;
+                }
+            }
+        }
 
         let a_exists = world_a.chunk_exists(dim, cp_a);
         if !a_exists {
-            if chunk_b.is_none() {
+            if !any_b_present {
                 continue;
             }
             tx.record_chunk_if_needed(world_a, cp_a);
@@ -656,22 +677,24 @@ pub fn copy_from_format_in_box(
             tx.record_chunk_if_needed(world_a, cp_a);
         }
 
-        let origin = cp_a.world_origin();
-        let x0 = (clamped.min.x - origin.x).clamp(0, 15) as usize;
-        let x1 = (clamped.max.x - 1 - origin.x).clamp(0, 15) as usize;
-        let z0 = (clamped.min.z - origin.z).clamp(0, 15) as usize;
-        let z1 = (clamped.max.z - 1 - origin.z).clamp(0, 15) as usize;
-
         let reg_arc = world_a.registry.clone();
         if let Ok(Some(chunk_a)) = world_a.get_chunk_mut(dim, cp_a) {
             let reg_r = reg_arc.read();
             let mut chunk_changed = false;
             for y in clamped.min.y..clamped.max.y {
+                let wy_b = y + dy;
                 for z in z0..=z1 {
+                    let wz_b = origin.z + z as i32 + dz;
+                    let cb_z = wz_b.div_euclid(16);
+                    let lz_b = wz_b.rem_euclid(16) as usize;
                     for x in x0..=x1 {
-                        let b_id = chunk_b
-                            .as_ref()
-                            .map(|cb| cb.get_block(x, y, z))
+                        let wx_b = origin.x + x as i32 + dx;
+                        let cb_x = wx_b.div_euclid(16);
+                        let lx_b = wx_b.rem_euclid(16) as usize;
+                        let b_id = b_cache
+                            .get(&ChunkPos::new(cb_x, cb_z))
+                            .and_then(|opt| opt.as_ref())
+                            .map(|cb| cb.get_block(lx_b, wy_b, lz_b))
                             .unwrap_or(BlockStateId::AIR);
                         let a_id = chunk_a.get_block(x, y, z);
                         if only_differing && reg_r.matches(a_id, b_id, ignore_properties) {
@@ -684,7 +707,7 @@ pub fn copy_from_format_in_box(
                     }
                 }
             }
-            // Replace block entities inside clamped box with those from chunk_b
+            // Replace block entities inside clamped box with those from overlapping World B chunks
             let before_be = chunk_a.block_entities.len();
             chunk_a.block_entities.retain(|be| {
                 if let (Some(bx), Some(by), Some(bz)) =
@@ -698,18 +721,28 @@ pub fn copy_from_format_in_box(
             if chunk_a.block_entities.len() != before_be {
                 chunk_changed = true;
             }
-            if let Some(cb) = &chunk_b {
-                for be in &cb.block_entities {
-                    if let (Some(bx), Some(by), Some(bz)) =
-                        (be.get_int("x"), be.get_int("y"), be.get_int("z"))
-                    {
-                        let target_pos = IVec3::new(bx - dx_blocks, by, bz - dz_blocks);
-                        if clamped.contains(target_pos) {
-                            let mut cloned = be.clone();
-                            cloned.insert("x", target_pos.x);
-                            cloned.insert("z", target_pos.z);
-                            chunk_a.block_entities.push(cloned);
-                            chunk_changed = true;
+            for bz in min_bz..=max_bz {
+                for bx in min_bx..=max_bx {
+                    if let Some(Some(cb)) = b_cache.get(&ChunkPos::new(bx, bz)) {
+                        for be in &cb.block_entities {
+                            if let (Some(ex), Some(ey), Some(ez)) =
+                                (be.get_int("x"), be.get_int("y"), be.get_int("z"))
+                            {
+                                let target_pos = IVec3::new(ex - dx, ey - dy, ez - dz);
+                                if clamped.contains(target_pos)
+                                    && ChunkPos::new(
+                                        target_pos.x.div_euclid(16),
+                                        target_pos.z.div_euclid(16),
+                                    ) == cp_a
+                                {
+                                    let mut cloned = be.clone();
+                                    cloned.insert("x", target_pos.x);
+                                    cloned.insert("y", target_pos.y);
+                                    cloned.insert("z", target_pos.z);
+                                    chunk_a.block_entities.push(cloned);
+                                    chunk_changed = true;
+                                }
+                            }
                         }
                     }
                 }

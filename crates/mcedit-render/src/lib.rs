@@ -14,7 +14,8 @@ pub use atlas::{
 };
 pub use camera::{CameraController, CameraInputs, ViewMode};
 pub use compare_mesher::{
-    mesh_chunk_compare, mesh_lod_overhead_tile_compare, mesh_lod_voxel_tile_compare,
+    CompareWorldBSnapshot, mesh_chunk_compare, mesh_lod_overhead_tile_compare,
+    mesh_lod_voxel_tile_compare,
 };
 pub use frustum::Frustum;
 pub use mesher::{
@@ -335,13 +336,13 @@ mod tests {
             south: None,
             north: None,
         };
-        let snap_b = ChunkNeighborSnapshot {
+        let snap_b = CompareWorldBSnapshot::from_aligned(ChunkNeighborSnapshot {
             center: std::sync::Arc::new(chunk_b),
             east: None,
             west: None,
             south: None,
             north: None,
-        };
+        });
 
         let mesh = mesh_chunk_compare(
             cp,
@@ -355,6 +356,102 @@ mod tests {
         assert_eq!(mesh.packed_diff_red.len(), 6, "mismatched cube -> 6 packed_diff_red faces");
         assert_eq!(mesh.packed_diff_gray_a.len(), 6, "only-in-A cube -> 6 packed_diff_gray_a faces");
         assert_eq!(mesh.packed_diff_gray_b.len(), 6, "only-in-B cube -> 6 packed_diff_gray_b faces");
+    }
+
+    #[test]
+    fn compare_mesher_subchunk_block_offset_aligns_across_chunk_boundaries() {
+        let reg = BlockRegistry::with_pre113_defaults();
+        let atlas = TextureAtlas::default_atlas();
+        let palette = atlas.build_lod_colors(&reg);
+        let stone = reg.find_by_legacy(1, 0).unwrap();
+        let dirt = reg.find_by_legacy(3, 0).unwrap();
+
+        let cp_a = ChunkPos::new(0, 0);
+        let mut chunk_a = Chunk::new(cp_a, 0, 15);
+        // Place stone at (15, 10, 15) in World A chunk (0, 0)
+        // and dirt at (14, 10, 15) in World A chunk (0, 0)
+        chunk_a.set_block(15, 10, 15, stone);
+        chunk_a.set_block(14, 10, 15, dirt);
+
+        // Shift World B by block_offset = [2, 1, 3]:
+        // A(15, 10, 15) -> B(17, 11, 18) => chunk (1, 1), local (1, 11, 2) -> stone (Match!)
+        // A(14, 10, 15) -> B(16, 11, 18) => chunk (1, 1), local (0, 11, 2) -> stone (Mismatch vs dirt!)
+        // Also place an extra B-only block at B(2, 17, 3) -> A(0, 16, 0) (different section Y=1!)
+        let mut chunk_b00 = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        chunk_b00.set_block(2, 17, 3, stone);
+        let mut chunk_b11 = Chunk::new(ChunkPos::new(1, 1), 0, 15);
+        chunk_b11.set_block(1, 11, 2, stone);
+        chunk_b11.set_block(0, 11, 2, stone);
+
+        let arc_b00 = std::sync::Arc::new(chunk_b00);
+        let arc_b11 = std::sync::Arc::new(chunk_b11);
+        let cmp = mcedit_core::CompareConfig {
+            block_offset: [2, 1, 3],
+            ..Default::default()
+        };
+
+        let snap_a = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(chunk_a),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let snap_b = CompareWorldBSnapshot::from_fetcher(cp_a, cmp.block_offset, |p| {
+            if p == ChunkPos::new(0, 0) {
+                Some(arc_b00.clone())
+            } else if p == ChunkPos::new(1, 1) {
+                Some(arc_b11.clone())
+            } else {
+                None
+            }
+        })
+        .expect("shifted snapshot must find overlapping chunks");
+
+        let mesh = mesh_chunk_compare(
+            cp_a,
+            Some(&snap_a),
+            Some(&snap_b),
+            &reg,
+            MeshOptions::default(),
+            cmp,
+        );
+        // (15,10,15) matches B(17,11,18) -> opaque (5 exposed faces since (14,10,15) is adjacent opaque mismatch)
+        // (14,10,15) mismatches B(16,11,18) -> red (5 exposed faces)
+        // B(2,17,3) -> A(0,16,0) is OnlyInB across vertical section boundary -> 6 gray_b faces
+        assert_eq!(mesh.packed_opaque.len(), 5, "aligned cross-chunk match should emit 5 opaque faces");
+        assert_eq!(mesh.packed_diff_red.len(), 5, "aligned cross-chunk mismatch should emit 5 red faces");
+        assert!(mesh.packed_diff_gray_a.is_empty(), "no A-only blocks should remain");
+        assert_eq!(
+            mesh.packed_diff_gray_b.len(),
+            6,
+            "vertically shifted B-only block in upper section must emit 6 gray_b faces"
+        );
+
+        // Verify 2D overhead compare also aligns sub-chunk X/Y/Z offsets cleanly
+        let surf_a = mcedit_core::LodChunkSurface::from_chunk(&snap_a.center, &reg);
+        let surf_b00 = mcedit_core::LodChunkSurface::from_chunk(&arc_b00, &reg);
+        let surf_b11 = mcedit_core::LodChunkSurface::from_chunk(&arc_b11, &reg);
+        let ov = mesh_lod_overhead_tile_compare(
+            0,
+            0,
+            &[surf_a],
+            &[surf_b00, surf_b11],
+            1,
+            &palette,
+            0,
+            256,
+            &reg,
+            cmp,
+        );
+        // Only (14,10,15) is mismatched -> must produce red vertex, while (15,10,15) matches normally
+        assert!(
+            ov.opaque
+                .vertices
+                .iter()
+                .any(|v| v.color[0] > v.color[1].saturating_add(40)),
+            "2D overhead diff with sub-chunk offset should highlight mismatched column"
+        );
     }
 
     #[test]
@@ -384,13 +481,13 @@ mod tests {
             south: None,
             north: None,
         };
-        let snap_b = ChunkNeighborSnapshot {
+        let snap_b = CompareWorldBSnapshot::from_aligned(ChunkNeighborSnapshot {
             center: std::sync::Arc::new(chunk_b),
             east: None,
             west: None,
             south: None,
             north: None,
-        };
+        });
 
         // Strict mode: rotated stairs are flagged as Mismatch (diff_red)
         let strict_cfg = mcedit_core::CompareConfig {
@@ -455,13 +552,13 @@ mod tests {
             south: None,
             north: None,
         };
-        let snap_b = ChunkNeighborSnapshot {
+        let snap_b = CompareWorldBSnapshot::from_aligned(ChunkNeighborSnapshot {
             center: std::sync::Arc::new(chunk_b),
             east: None,
             west: None,
             south: None,
             north: None,
-        };
+        });
 
         let cmp = mcedit_core::CompareConfig {
             hide_matching: true,

@@ -25,8 +25,8 @@ use mcedit_core::{
 use mcedit_formats::FormatRegistry;
 use mcedit_plugins::PluginRegistry;
 use mcedit_render::{
-    CameraController, ChunkNeighborSnapshot, LodColorTable, LodRaycastIndex, LodRegionKey,
-    LodTileOccupancy, MeshOptions, OverlayMeshBuilder, RaycastHit, SectionMeshData,
+    CameraController, ChunkNeighborSnapshot, CompareWorldBSnapshot, LodColorTable, LodRaycastIndex,
+    LodRegionKey, LodTileOccupancy, MeshOptions, OverlayMeshBuilder, RaycastHit, SectionMeshData,
     SectionMeshKey, TextureAtlas, ViewMode, WorldRenderer, mesh_chunk_compare, mesh_chunk_full,
     mesh_lod_overhead_tile, mesh_lod_overhead_tile_compare, mesh_lod_voxel_tile,
     mesh_lod_voxel_tile_compare, mesh_volume_preview, raycast_or_air, raycast_world_with_lod,
@@ -834,8 +834,8 @@ impl EditorState {
             c.get_block(lx, pos.y, lz)
         };
 
-        let off = self.compare.config.chunk_offset;
-        let pos_b = IVec3::new(pos.x + off.0 * 16, pos.y, pos.z + off.1 * 16);
+        let off = self.compare.config.block_offset;
+        let pos_b = IVec3::new(pos.x + off[0], pos.y + off[1], pos.z + off[2]);
         let id_b = wb.get_cached_block(dim, pos_b)?;
 
         let reg = self.registry.read();
@@ -854,6 +854,15 @@ impl EditorState {
     pub fn raycast_cursor(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RaycastHit> {
         let world = self.world.as_ref()?;
         let dim = world.active_dim;
+        if self.compare.is_active()
+            && self.compare.config.view_mode == mcedit_core::CompareViewMode::OnlyWorldB
+        {
+            return self
+                .compare
+                .world_b
+                .as_ref()
+                .and_then(|wb| self.raycast_compare_world_b(wb, dim, origin, dir, max_dist));
+        }
         let hit_a = raycast_world_with_lod(
             world,
             dim,
@@ -863,7 +872,10 @@ impl EditorState {
             max_dist,
             self.camera.mode,
         );
-        if !self.compare.is_active() || !self.compare.config.show_only_b {
+        if !self.compare.is_active()
+            || self.compare.config.view_mode == mcedit_core::CompareViewMode::OnlyWorldA
+            || !self.compare.config.show_only_b
+        {
             return hit_a;
         }
         let Some(wb) = &self.compare.world_b else {
@@ -890,27 +902,32 @@ impl EditorState {
             return None;
         }
         let dir = dir.normalize();
-        let off = self.compare.config.chunk_offset;
-        let min_y = wb.min_y;
-        let max_y = wb.max_y;
+        let [off_x, off_y, off_z] = self.compare.config.block_offset;
+        let min_y_b = wb.min_y;
+        let max_y_b = wb.max_y;
+        let min_y_a = min_y_b - off_y;
+        let max_y_a = max_y_b - off_y;
         let cache = wb.chunk_cache.read();
 
         if self.camera.mode == ViewMode::Chunk2D {
             let wx = origin.x.floor() as i32;
             let wz = origin.z.floor() as i32;
-            let cp_b = ChunkPos::new(wx.div_euclid(16) + off.0, wz.div_euclid(16) + off.1);
+            let wx_b = wx + off_x;
+            let wz_b = wz + off_z;
+            let cp_b = ChunkPos::new(wx_b.div_euclid(16), wz_b.div_euclid(16));
             if let Some(chunk) = cache.get(&(dim, cp_b)) {
-                let lx = wx.rem_euclid(16) as usize;
-                let lz = wz.rem_euclid(16) as usize;
+                let lx = wx_b.rem_euclid(16) as usize;
+                let lz = wz_b.rem_euclid(16) as usize;
                 let h = chunk.heightmap[(lz << 4) | lx];
-                for y in (min_y..=h.min(max_y - 1)).rev() {
-                    if chunk.get_block(lx, y, lz) != BlockStateId::AIR {
-                        let pos = IVec3::new(wx, y, wz);
+                for y_b in (min_y_b..=h.min(max_y_b - 1)).rev() {
+                    if chunk.get_block(lx, y_b, lz) != BlockStateId::AIR {
+                        let y_a = y_b - off_y;
+                        let pos = IVec3::new(wx, y_a, wz);
                         return Some(RaycastHit {
                             block_pos: pos,
                             adjacent_pos: pos + IVec3::Y,
                             face: Face::Up,
-                            distance: (origin.y - y as f32).abs(),
+                            distance: (origin.y - y_a as f32).abs(),
                         });
                     }
                 }
@@ -919,20 +936,20 @@ impl EditorState {
         }
 
         let mut t = 0.0f32;
-        if origin.y >= max_y as f32 {
+        if origin.y >= max_y_a as f32 {
             if dir.y >= -1e-6 {
                 return None;
             }
-            let dt = (max_y as f32 - 0.001 - origin.y) / dir.y;
+            let dt = (max_y_a as f32 - 0.001 - origin.y) / dir.y;
             if dt > max_distance {
                 return None;
             }
             t = dt.max(0.0);
-        } else if origin.y < min_y as f32 {
+        } else if origin.y < min_y_a as f32 {
             if dir.y <= 1e-6 {
                 return None;
             }
-            let dt = (min_y as f32 + 0.001 - origin.y) / dir.y;
+            let dt = (min_y_a as f32 + 0.001 - origin.y) / dir.y;
             if dt > max_distance {
                 return None;
             }
@@ -962,25 +979,25 @@ impl EditorState {
                 p.y.floor() as i32,
                 p.z.floor() as i32,
             );
-            if (voxel.y < min_y && step_sign.y < 0) || (voxel.y >= max_y && step_sign.y > 0) {
+            if (voxel.y < min_y_a && step_sign.y < 0) || (voxel.y >= max_y_a && step_sign.y > 0) {
                 break;
             }
-            let cp_b = ChunkPos::new(
-                voxel.x.div_euclid(16) + off.0,
-                voxel.z.div_euclid(16) + off.1,
-            );
+            let bx = voxel.x + off_x;
+            let by = voxel.y + off_y;
+            let bz = voxel.z + off_z;
+            let cp_b = ChunkPos::new(bx.div_euclid(16), bz.div_euclid(16));
             if let Some(chunk) = cache.get(&(dim, cp_b))
-                && voxel.y >= min_y
-                && voxel.y < max_y
+                && by >= min_y_b
+                && by < max_y_b
             {
-                let sy = voxel.y.div_euclid(16);
+                let sy = by.div_euclid(16);
                 if let Some(sec) = chunk.sections.get(&sy)
                     && !sec.is_all_air()
                 {
                     let b = sec.get_block(
-                        voxel.x.rem_euclid(16) as usize,
-                        voxel.y.rem_euclid(16) as usize,
-                        voxel.z.rem_euclid(16) as usize,
+                        bx.rem_euclid(16) as usize,
+                        by.rem_euclid(16) as usize,
+                        bz.rem_euclid(16) as usize,
                     );
                     if b != BlockStateId::AIR {
                         return Some(RaycastHit {
@@ -1031,7 +1048,7 @@ impl EditorState {
         let Some(format_b) = self.compare.world_b.as_ref().map(|wb| wb.format.clone()) else {
             return;
         };
-        let chunk_offset = self.compare.config.chunk_offset;
+        let block_offset = self.compare.config.block_offset;
         let only_differing = self.compare.copy_only_differing;
         let ignore_properties = self.compare.config.ignore_properties;
 
@@ -1045,7 +1062,7 @@ impl EditorState {
             dim,
             format_b.as_ref(),
             box_,
-            chunk_offset,
+            block_offset,
             only_differing,
             ignore_properties,
             &mut tx,
@@ -1499,7 +1516,7 @@ impl EditorState {
         let upload_start = Instant::now();
         let mut uploaded_any = false;
         let cmp_active = self.compare.is_active();
-        let cmp_off = self.compare.config.chunk_offset;
+        let cmp_cfg_cur = self.compare.config;
         while upload_start.elapsed() < Duration::from_millis(4) {
             let Ok(result) = self.mesh_rx.try_recv() else {
                 break;
@@ -1519,10 +1536,7 @@ impl EditorState {
                     self.lod0_inflight.remove(&(dim, pos));
                     let exists_in_b = cmp_active
                         && self.compare.world_b.as_ref().is_some_and(|wb| {
-                            wb.chunk_exists(
-                                dim,
-                                ChunkPos::new(pos.cx() + cmp_off.0, pos.cz() + cmp_off.1),
-                            )
+                            wb.any_chunk_overlapping_a(dim, pos, &cmp_cfg_cur)
                         });
                     if let Some(world) = &mut self.world
                         && world.active_dim == dim
@@ -1660,10 +1674,14 @@ impl EditorState {
                 && let Some(wb) = &self.compare.world_b
                 && let Some(b_chunks) = wb.known_chunks.get(&dim)
             {
-                let off = self.compare.config.chunk_offset;
+                let cmp_cfg = self.compare.config;
                 for &cp_b in b_chunks {
-                    let cp_a = ChunkPos::new(cp_b.cx() - off.0, cp_b.cz() - off.1);
-                    tile_set.insert((cp_a.cx().div_euclid(8), cp_a.cz().div_euclid(8)));
+                    let (min_ax, max_ax, min_az, max_az) = cmp_cfg.world_a_chunk_bounds_for_b(cp_b);
+                    for az in min_az..=max_az {
+                        for ax in min_ax..=max_ax {
+                            tile_set.insert((ax.div_euclid(8), az.div_euclid(8)));
+                        }
+                    }
                 }
             }
             self.active_lod_tiles = tile_set.into_iter().collect();
@@ -1751,15 +1769,11 @@ impl EditorState {
         } else {
             None
         };
-        let cmp_offset = self.compare.config.chunk_offset;
+        let cmp_cfg_live = self.compare.config;
         let chunk_exists_union = |cp: ChunkPos| -> bool {
             world.chunk_exists(dim, cp)
-                || compare_wb_ref.is_some_and(|wb| {
-                    wb.chunk_exists(
-                        dim,
-                        ChunkPos::new(cp.cx() + cmp_offset.0, cp.cz() + cmp_offset.1),
-                    )
-                })
+                || compare_wb_ref
+                    .is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg_live))
         };
 
         // 4. Schedule LOD 0 full-3D chunks completely off the main thread (when detail_r > 0).
@@ -2031,21 +2045,14 @@ impl EditorState {
                         }
                     }
 
-                    // If Compare mode is active, load World B's matching chunks + 4 neighbors in parallel
+                    // If Compare mode is active, load World B's overlapping chunks + neighbors in parallel
                     if let Some((fmt_b, cache_b, cmp_cfg)) = &cmp_batch {
-                        let off = cmp_cfg.chunk_offset;
-                        let mut needed_b: Vec<ChunkPos> = Vec::with_capacity(batch_targets.len() * 5);
+                        let mut needed_b: Vec<ChunkPos> = Vec::with_capacity(batch_targets.len() * 6);
                         {
                             let cb_r = cache_b.read();
                             for &cp in &batch_targets {
-                                for nb_a in [
-                                    cp,
-                                    ChunkPos::new(cp.cx() + 1, cp.cz()),
-                                    ChunkPos::new(cp.cx() - 1, cp.cz()),
-                                    ChunkPos::new(cp.cx(), cp.cz() + 1),
-                                    ChunkPos::new(cp.cx(), cp.cz() - 1),
-                                ] {
-                                    let p_b = ChunkPos::new(nb_a.cx() + off.0, nb_a.cz() + off.1);
+                                for p_b in CompareWorldBSnapshot::needed_chunks(cp, cmp_cfg.block_offset)
+                                {
                                     if !cb_r.contains_key(&(dim, p_b)) && !needed_b.contains(&p_b) {
                                         needed_b.push(p_b);
                                     }
@@ -2115,14 +2122,15 @@ impl EditorState {
                         };
 
                         if let Some((_, cache_b, cmp_cfg)) = &cmp_batch {
-                            let off = cmp_cfg.chunk_offset;
-                            let fetch_b = |p_a: ChunkPos| -> Option<Arc<Chunk>> {
-                                let p_b = ChunkPos::new(p_a.cx() + off.0, p_a.cz() + off.1);
-                                cache_b.read().get(&(dim, p_b)).cloned()
-                            };
                             let center_a = fetch_a(cp);
-                            let center_b = fetch_b(cp);
-                            if center_a.is_none() && center_b.is_none() {
+                            let snap_b = CompareWorldBSnapshot::from_fetcher(
+                                cp,
+                                cmp_cfg.block_offset,
+                                |p_b| cache_b.read().get(&(dim, p_b)).cloned(),
+                            );
+                            if center_a.is_none()
+                                && snap_b.as_ref().is_none_or(|sb| !sb.has_interior())
+                            {
                                 if is_urgent {
                                     urgent_near.fetch_sub(1, Ordering::Relaxed);
                                 }
@@ -2146,13 +2154,6 @@ impl EditorState {
                                 west: fetch_a(ChunkPos::new(cp.cx() - 1, cp.cz())),
                                 south: fetch_a(ChunkPos::new(cp.cx(), cp.cz() + 1)),
                                 north: fetch_a(ChunkPos::new(cp.cx(), cp.cz() - 1)),
-                            });
-                            let snap_b = center_b.map(|center| ChunkNeighborSnapshot {
-                                center,
-                                east: fetch_b(ChunkPos::new(cp.cx() + 1, cp.cz())),
-                                west: fetch_b(ChunkPos::new(cp.cx() - 1, cp.cz())),
-                                south: fetch_b(ChunkPos::new(cp.cx(), cp.cz() + 1)),
-                                north: fetch_b(ChunkPos::new(cp.cx(), cp.cz() - 1)),
                             });
                             let mut opts = mesh_opts;
                             opts.cull_underground = cull_ug;
@@ -2333,12 +2334,8 @@ impl EditorState {
                     for lx in 0..8 {
                         let cp = ChunkPos::new(rx8 * 8 + lx, rz8 * 8 + lz);
                         let in_a = world.chunk_exists(dim, cp);
-                        let in_b = compare_wb_ref.is_some_and(|wb| {
-                            wb.chunk_exists(
-                                dim,
-                                ChunkPos::new(cp.cx() + cmp_offset.0, cp.cz() + cmp_offset.1),
-                            )
-                        });
+                        let in_b = compare_wb_ref
+                            .is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg_live));
                         if in_a || in_b {
                             let override_chunk = if in_a {
                                 world
@@ -2362,6 +2359,23 @@ impl EditorState {
                     continue;
                 }
 
+                let mut b_tile_chunks: Vec<ChunkPos> = Vec::new();
+                if let Some(wb) = compare_wb_ref {
+                    let [off_x, _, off_z] = cmp_cfg_live.block_offset;
+                    let min_bx = (rx8 * 128 + off_x).div_euclid(16);
+                    let max_bx = (rx8 * 128 + 127 + off_x).div_euclid(16);
+                    let min_bz = (rz8 * 128 + off_z).div_euclid(16);
+                    let max_bz = (rz8 * 128 + 127 + off_z).div_euclid(16);
+                    for bz in min_bz..=max_bz {
+                        for bx in min_bx..=max_bx {
+                            let cp_b = ChunkPos::new(bx, bz);
+                            if wb.chunk_exists(dim, cp_b) {
+                                b_tile_chunks.push(cp_b);
+                            }
+                        }
+                    }
+                }
+
                 self.lod_regions_inflight.insert((dim, key));
                 dispatched += 1;
 
@@ -2373,8 +2387,27 @@ impl EditorState {
                 let task_gen = self.world_gen;
                 let active_gen = self.active_world_gen.clone();
                 let cmp_lod = compare_ctx.clone();
-                let tile_min_y = compare_wb_ref.map_or(min_y, |wb| min_y.min(wb.min_y));
-                let tile_max_y = compare_wb_ref.map_or(max_y, |wb| max_y.max(wb.max_y));
+                let off_y = cmp_cfg_live.block_offset[1];
+                let tile_min_y = compare_wb_ref.map_or(min_y, |wb| min_y.min(wb.min_y - off_y));
+                let tile_max_y = compare_wb_ref.map_or(max_y, |wb| max_y.max(wb.max_y - off_y));
+
+                let load_compare_chunk =
+                    |dim: DimensionId,
+                     cp: ChunkPos,
+                     override_c: Option<Arc<Chunk>>,
+                     cache: &crate::tools::compare::CompareChunkCache,
+                     fmt: &Arc<dyn mcedit_core::WorldFormat>,
+                     reg: &Arc<RwLock<BlockRegistry>>|
+                     -> Option<Arc<Chunk>> {
+                        override_c
+                            .or_else(|| cache.read().get(&(dim, cp)).cloned())
+                            .or_else(|| {
+                                fmt.load_chunk_with_registry(dim, cp, reg)
+                                    .ok()
+                                    .flatten()
+                                    .map(Arc::new)
+                            })
+                    };
 
                 if is_2d {
                     rayon::spawn(move || {
@@ -2382,71 +2415,37 @@ impl EditorState {
                             return;
                         }
                         if let Some((fmt_b, cache_b, cmp_cfg)) = cmp_lod {
-                            let off = cmp_cfg.chunk_offset;
-                            let pairs: Vec<(
-                                ChunkPos,
-                                Option<LodChunkSurface>,
-                                Option<LodChunkSurface>,
-                            )> = tile_chunks
+                            let covered_chunks: Vec<ChunkPos> =
+                                tile_chunks.iter().map(|(cp, _, _, _)| *cp).collect();
+                            let surfs_a: Vec<LodChunkSurface> = tile_chunks
                                 .into_par_iter()
-                                .filter_map(|(cp, override_c, in_a, in_b)| {
+                                .filter_map(|(cp, override_c, in_a, _)| {
+                                    if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
+                                        return None;
+                                    }
+                                    load_compare_chunk(
+                                        dim,
+                                        cp,
+                                        override_c,
+                                        &cache_arc,
+                                        &format_arc,
+                                        &reg_arc,
+                                    )
+                                    .map(|c| LodChunkSurface::from_chunk(&c, &reg_arc.read()))
+                                })
+                                .collect();
+                            let surfs_b: Vec<LodChunkSurface> = b_tile_chunks
+                                .into_par_iter()
+                                .filter_map(|cp_b| {
                                     if active_gen.load(Ordering::Relaxed) != task_gen {
                                         return None;
                                     }
-                                    let surf_a = if in_a {
-                                        let cached = override_c
-                                            .or_else(|| cache_arc.read().get(&(dim, cp)).cloned());
-                                        let c = cached.or_else(|| {
-                                            format_arc
-                                                .load_chunk_with_registry(dim, cp, &reg_arc)
-                                                .ok()
-                                                .flatten()
-                                                .map(Arc::new)
-                                        });
-                                        c.map(|c| LodChunkSurface::from_chunk(&c, &reg_arc.read()))
-                                    } else {
-                                        None
-                                    };
-                                    let surf_b = if in_b {
-                                        let cp_b = ChunkPos::new(cp.cx() + off.0, cp.cz() + off.1);
-                                        let cached = cache_b.read().get(&(dim, cp_b)).cloned();
-                                        let c = cached.or_else(|| {
-                                            fmt_b
-                                                .load_chunk_with_registry(dim, cp_b, &reg_arc)
-                                                .ok()
-                                                .flatten()
-                                                .map(Arc::new)
-                                        });
-                                        c.map(|c| {
-                                            let mut s =
-                                                LodChunkSurface::from_chunk(&c, &reg_arc.read());
-                                            s.pos = cp;
-                                            s
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    if surf_a.is_some() || surf_b.is_some() {
-                                        Some((cp, surf_a, surf_b))
-                                    } else {
-                                        None
-                                    }
+                                    load_compare_chunk(dim, cp_b, None, &cache_b, &fmt_b, &reg_arc)
+                                        .map(|c| LodChunkSurface::from_chunk(&c, &reg_arc.read()))
                                 })
                                 .collect();
                             if active_gen.load(Ordering::Relaxed) != task_gen {
                                 return;
-                            }
-                            let mut surfs_a = Vec::new();
-                            let mut surfs_b = Vec::new();
-                            let mut covered_chunks = Vec::with_capacity(pairs.len());
-                            for (cp, sa, sb) in pairs {
-                                covered_chunks.push(cp);
-                                if let Some(s) = sa {
-                                    surfs_a.push(s);
-                                }
-                                if let Some(s) = sb {
-                                    surfs_b.push(s);
-                                }
                             }
                             let reg = reg_arc.read();
                             let mesh = mesh_lod_overhead_tile_compare(
@@ -2518,80 +2517,45 @@ impl EditorState {
                             return;
                         }
                         if let Some((fmt_b, cache_b, cmp_cfg)) = cmp_lod {
-                            let off = cmp_cfg.chunk_offset;
-                            let pairs: Vec<(
-                                ChunkPos,
-                                Option<LodChunkVoxels>,
-                                Option<LodChunkVoxels>,
-                            )> = tile_chunks
+                            let covered_chunks: Vec<ChunkPos> =
+                                tile_chunks.iter().map(|(cp, _, _, _)| *cp).collect();
+                            let voxels_a: Vec<LodChunkVoxels> = tile_chunks
                                 .into_par_iter()
-                                .filter_map(|(cp, override_c, in_a, in_b)| {
+                                .filter_map(|(cp, override_c, in_a, _)| {
+                                    if !in_a || active_gen.load(Ordering::Relaxed) != task_gen {
+                                        return None;
+                                    }
+                                    load_compare_chunk(
+                                        dim,
+                                        cp,
+                                        override_c,
+                                        &cache_arc,
+                                        &format_arc,
+                                        &reg_arc,
+                                    )
+                                    .map(|c| {
+                                        LodChunkVoxels::from_chunk_exact(&c, step, &reg_arc.read())
+                                    })
+                                })
+                                .collect();
+                            let voxels_b: Vec<LodChunkVoxels> = b_tile_chunks
+                                .into_par_iter()
+                                .filter_map(|cp_b| {
                                     if active_gen.load(Ordering::Relaxed) != task_gen {
                                         return None;
                                     }
-                                    let vox_a = if in_a {
-                                        let cached = override_c
-                                            .or_else(|| cache_arc.read().get(&(dim, cp)).cloned());
-                                        let c = cached.or_else(|| {
-                                            format_arc
-                                                .load_chunk_with_registry(dim, cp, &reg_arc)
-                                                .ok()
-                                                .flatten()
-                                                .map(Arc::new)
-                                        });
-                                        c.map(|c| {
+                                    load_compare_chunk(dim, cp_b, None, &cache_b, &fmt_b, &reg_arc)
+                                        .map(|c| {
                                             LodChunkVoxels::from_chunk_exact(
                                                 &c,
                                                 step,
                                                 &reg_arc.read(),
                                             )
                                         })
-                                    } else {
-                                        None
-                                    };
-                                    let vox_b = if in_b {
-                                        let cp_b = ChunkPos::new(cp.cx() + off.0, cp.cz() + off.1);
-                                        let cached = cache_b.read().get(&(dim, cp_b)).cloned();
-                                        let c = cached.or_else(|| {
-                                            fmt_b
-                                                .load_chunk_with_registry(dim, cp_b, &reg_arc)
-                                                .ok()
-                                                .flatten()
-                                                .map(Arc::new)
-                                        });
-                                        c.map(|c| {
-                                            let mut v = LodChunkVoxels::from_chunk_exact(
-                                                &c,
-                                                step,
-                                                &reg_arc.read(),
-                                            );
-                                            v.pos = cp;
-                                            v
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    if vox_a.is_some() || vox_b.is_some() {
-                                        Some((cp, vox_a, vox_b))
-                                    } else {
-                                        None
-                                    }
                                 })
                                 .collect();
                             if active_gen.load(Ordering::Relaxed) != task_gen {
                                 return;
-                            }
-                            let mut voxels_a = Vec::new();
-                            let mut voxels_b = Vec::new();
-                            let mut covered_chunks = Vec::with_capacity(pairs.len());
-                            for (cp, va, vb) in pairs {
-                                covered_chunks.push(cp);
-                                if let Some(v) = va {
-                                    voxels_a.push(v);
-                                }
-                                if let Some(v) = vb {
-                                    voxels_b.push(v);
-                                }
                             }
                             let reg = reg_arc.read();
                             let (mesh, occ) = mesh_lod_voxel_tile_compare(
@@ -2730,13 +2694,17 @@ impl EditorState {
         } else {
             None
         };
-        let cmp_off = self.compare.config.chunk_offset;
+        let cmp_cfg = self.compare.config;
         if let Some(wb) = compare_wb
             && let Some(b_chunks) = wb.known_chunks.get(&dim)
         {
             for &cp_b in b_chunks {
-                let cp_a = ChunkPos::new(cp_b.cx() - cmp_off.0, cp_b.cz() - cmp_off.1);
-                region_set.insert(cp_a.region_pos());
+                let (min_ax, max_ax, min_az, max_az) = cmp_cfg.world_a_chunk_bounds_for_b(cp_b);
+                for az in min_az..=max_az {
+                    for ax in min_ax..=max_ax {
+                        region_set.insert(ChunkPos::new(ax, az).region_pos());
+                    }
+                }
             }
         }
         let mut regions: Vec<(i32, i32)> = region_set.into_iter().collect();
@@ -2753,12 +2721,7 @@ impl EditorState {
             &regions,
             |cp| {
                 world.chunk_exists(dim, cp)
-                    || compare_wb.is_some_and(|wb| {
-                        wb.chunk_exists(
-                            dim,
-                            ChunkPos::new(cp.cx() + cmp_off.0, cp.cz() + cmp_off.1),
-                        )
-                    })
+                    || compare_wb.is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg))
             },
             |cp| self.loaded_chunks_for_grid.contains(&(dim, cp)),
         );
