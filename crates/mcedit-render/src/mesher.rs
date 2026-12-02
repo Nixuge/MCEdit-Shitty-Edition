@@ -306,9 +306,6 @@ pub struct MeshOptions {
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub hide_barriers: bool,
-    /// When true (for distant LOD 0 chunks while the camera is above ground), skips
-    /// meshing sections strictly buried below the chunk neighborhood's minimum surface height.
-    pub cull_underground: bool,
 }
 
 /// Meshes all non-empty sections of a chunk into one merged `SectionMeshData`.
@@ -320,52 +317,7 @@ pub fn mesh_chunk_full(
 ) -> SectionMeshData {
     let _prof = mcedit_core::profiler::scope(mcedit_core::profiler::Stage::Lod0MeshFull);
     let mut out = SectionMeshData::default();
-    let min_underground_cutoff = if opts.cull_underground {
-        let chunk_min_y = snap.center.min_y();
-        // Ignore empty/void columns (heightmap == min_y) and take the 4th-lowest populated
-        // surface height (~1.5th percentile) so a single stray cave hole or void edge does not
-        // disable underground cave culling for the whole distant chunk, while preserving oceans,
-        // rivers, valleys, and ravines.
-        let mut valid_heights = [0i32; 256];
-        let mut valid_len = 0usize;
-        for &h in &snap.center.heightmap {
-            if h > chunk_min_y {
-                valid_heights[valid_len] = h;
-                valid_len += 1;
-            }
-        }
-        if valid_len > 0 {
-            let pick = 3.min(valid_len - 1);
-            let (_, &mut nth, _) = valid_heights[..valid_len].select_nth_unstable(pick);
-            let mut min_surf = nth;
-            for nb in [&snap.east, &snap.west, &snap.south, &snap.north]
-                .into_iter()
-                .flatten()
-            {
-                let nb_min_y = nb.min_y();
-                let mut nb_lowest = i32::MAX;
-                for &h in &nb.heightmap {
-                    if h > nb_min_y && h < nb_lowest {
-                        nb_lowest = h;
-                    }
-                }
-                if nb_lowest < min_surf {
-                    min_surf = nb_lowest;
-                }
-            }
-            Some(min_surf.saturating_sub(4))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     for &sy in snap.center.sections.keys() {
-        if let Some(cutoff) = min_underground_cutoff
-            && sy * 16 + 15 < cutoff
-        {
-            continue;
-        }
         mesh_section_into(snap, sy, reg, opts, &mut out);
     }
     let packed_quads =
@@ -467,35 +419,35 @@ impl<'a> SectionNeighborhood<'a> {
     }
 
     #[inline]
-    fn get_light_and_sky(&self, lx: i32, ly: i32, lz: i32) -> (u8, u8) {
+    fn get_light(&self, lx: i32, ly: i32, lz: i32) -> u8 {
         let wy = self.base_y + ly;
         if wy >= self.max_y {
-            return (15, 15);
+            return 15;
         }
         if wy < self.min_y {
-            return (4, 0);
+            return 4;
         }
         let (sec_opt, x, y, z) =
             if (0..16).contains(&lx) && (0..16).contains(&ly) && (0..16).contains(&lz) {
                 (Some(self.center), lx as usize, ly as usize, lz as usize)
             } else if lx >= 16 {
                 if !self.east_chunk_loaded {
-                    return (15, 15);
+                    return 15;
                 }
                 (self.east, (lx - 16) as usize, ly as usize, lz as usize)
             } else if lx < 0 {
                 if !self.west_chunk_loaded {
-                    return (15, 15);
+                    return 15;
                 }
                 (self.west, (lx + 16) as usize, ly as usize, lz as usize)
             } else if lz >= 16 {
                 if !self.south_chunk_loaded {
-                    return (15, 15);
+                    return 15;
                 }
                 (self.south, lx as usize, ly as usize, (lz - 16) as usize)
             } else if lz < 0 {
                 if !self.north_chunk_loaded {
-                    return (15, 15);
+                    return 15;
                 }
                 (self.north, lx as usize, ly as usize, (lz + 16) as usize)
             } else if ly >= 16 {
@@ -504,11 +456,11 @@ impl<'a> SectionNeighborhood<'a> {
                 (self.down, lx as usize, (ly + 16) as usize, lz as usize)
             };
         let Some(s) = sec_opt else {
-            return (15, 15);
+            return 15;
         };
         let sl = s.get_sky_light(x, y, z);
         let bl = s.get_block_light(x, y, z);
-        (sl.max(bl).clamp(4, 15), sl)
+        sl.max(bl).clamp(4, 15)
     }
 }
 
@@ -580,7 +532,7 @@ pub(crate) fn mesh_section_into(
                         continue;
                     }
 
-                    let fast_leaves = opts.fast_leaves || opts.cull_underground;
+                    let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
                     let is_trans = !opts.rough_graphics && meta.is_translucent;
@@ -630,36 +582,10 @@ pub(crate) fn mesh_section_into(
                         1
                     };
 
-                    let (raw_light, nb_sky) = if meta.is_liquid {
-                        let (l, sl) = hood.get_light_and_sky(lx as i32, ly as i32, lz as i32);
-                        (l.max(10), sl)
+                    let light = if meta.is_liquid {
+                        hood.get_light(lx as i32, ly as i32, lz as i32).max(10)
                     } else {
-                        hood.get_light_and_sky(nx, ny, nz)
-                    };
-
-                    // For distant chunks (>16 chunks away while above ground), cull faces inside
-                    // completely dark buried caves (even inside tall mountains!) where sky_light == 0
-                    // strictly below the column's surface heightmap.
-                    if opts.cull_underground && nb_sky == 0 {
-                        let wy = base_y + ly as i32;
-                        let col_h = snap.center.heightmap[(lz << 4) | lx];
-                        if wy < col_h - 3 {
-                            grid[cell_idx] = GreedyCubeFace::default();
-                            continue;
-                        }
-                    }
-
-                    // At distance (>16 chunks), quantize lighting to 4 coarse bands so subtle
-                    // 1-level shadow ripples don't shatter greedy-merged quads into 1x1 micro-quads.
-                    let light = if opts.cull_underground {
-                        match raw_light {
-                            14..=15 => 15,
-                            10..=13 => 12,
-                            6..=9 => 8,
-                            _ => 4,
-                        }
-                    } else {
-                        raw_light
+                        hood.get_light(nx, ny, nz)
                     };
                     let alpha = if meta.is_liquid { 200 } else { 255 };
                     let color = shaded_color(meta, face, light, alpha);
@@ -779,28 +705,6 @@ pub(crate) fn mesh_section_into(
                 }
                 let meta = reg.get_meta(id);
                 if meta.is_air || is_cube_shape(meta.shape, false) || meta.shape == BlockShape::Air
-                {
-                    continue;
-                }
-                // Beyond 16 chunks (>256 blocks), sub-pixel decorative foliage/fixtures are
-                // <1px wide yet generate millions of micro-triangles & cutout discard overdraw.
-                if opts.cull_underground
-                    && matches!(
-                        meta.shape,
-                        BlockShape::CrossPlant
-                            | BlockShape::Torch
-                            | BlockShape::Button
-                            | BlockShape::Lever
-                            | BlockShape::PressurePlate
-                            | BlockShape::Ladder
-                            | BlockShape::Vine
-                            | BlockShape::SignPost
-                            | BlockShape::WallSign
-                            | BlockShape::Rail
-                            | BlockShape::Redstone
-                            | BlockShape::Carpet
-                            | BlockShape::SnowLayer
-                    )
                 {
                     continue;
                 }

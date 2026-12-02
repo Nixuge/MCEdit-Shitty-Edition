@@ -698,7 +698,6 @@ pub fn execute_compare(
             rough_graphics: req.shot.rough_graphics,
             show_hidden_ores: req.shot.show_hidden_ores,
             hide_barriers: !req.shot.show_barriers,
-            cull_underground: false,
         };
         let (mode, cams) = resolve_cameras(ctx_a, dim, &req.shot)?;
         let sky = ctx_a.sky_color(dim, req.shot.black_skybox);

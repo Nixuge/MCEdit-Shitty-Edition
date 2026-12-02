@@ -452,8 +452,6 @@ impl AnvilPost113Format {
             chunk.biomes = BiomeStorage::Cells3D(cells_3d_biomes);
         }
 
-        compute_fast_heightmap(&mut chunk);
-
         if !readonly_fast {
             chunk.extra_nbt = container;
         }
@@ -619,7 +617,7 @@ impl WorldFormat for AnvilPost113Format {
         };
         profiler::add(Counter::ChunksDiskLoaded, 1);
         let _d = profiler::scope(Stage::ChunkDecode);
-        let chunk = self.decode_chunk_nbt(dim, pos, root, false, |pal_list, out| {
+        let mut chunk = self.decode_chunk_nbt(dim, pos, root, false, |pal_list, out| {
             for entry in pal_list.items() {
                 if let Some(st) = parse_palette_entry(entry) {
                     out.push(registry.intern(st));
@@ -628,6 +626,7 @@ impl WorldFormat for AnvilPost113Format {
                 }
             }
         })?;
+        compute_fast_heightmap(&mut chunk, registry);
         Ok(Some(chunk))
     }
 
@@ -668,11 +667,12 @@ impl WorldFormat for AnvilPost113Format {
         profiler::add(Counter::ChunksDiskLoaded, 1);
         let _d = profiler::scope(Stage::ChunkDecode);
         let fallback_stone = registry.find_by_legacy(1, 0).unwrap_or(BlockStateId::AIR);
-        let chunk = self.decode_chunk_nbt(dim, pos, root, true, |pal_list, out| {
+        let mut chunk = self.decode_chunk_nbt(dim, pos, root, true, |pal_list, out| {
             for entry in pal_list.items() {
                 out.push(resolve_palette_entry_readonly(entry, registry, fallback_stone));
             }
         })?;
+        compute_fast_heightmap(&mut chunk, registry);
         Ok(Some(chunk))
     }
 
@@ -711,7 +711,7 @@ impl WorldFormat for AnvilPost113Format {
         profiler::add(Counter::ChunksDiskLoaded, 1);
         let _d = profiler::scope(Stage::ChunkDecode);
         // Batch registry reads per section (1 read lock instead of 1 per palette entry)
-        let chunk = self.decode_chunk_nbt(dim, pos, root, true, |pal_list, out| {
+        let mut chunk = self.decode_chunk_nbt(dim, pos, root, true, |pal_list, out| {
             let mut missing: Vec<(usize, BlockState)> = Vec::new();
             {
                 let reg_r = registry.read();
@@ -742,6 +742,7 @@ impl WorldFormat for AnvilPost113Format {
                 }
             }
         })?;
+        compute_fast_heightmap(&mut chunk, &registry.read());
         Ok(Some(chunk))
     }
 
@@ -1257,13 +1258,24 @@ fn encode_section_blocks(
     Ok((pal_list, longs))
 }
 
-fn compute_fast_heightmap(chunk: &mut Chunk) {
+fn compute_fast_heightmap(chunk: &mut Chunk, reg: &BlockRegistry) {
     let min_y = chunk.min_y();
     chunk.heightmap.fill(min_y);
     let mut found = [false; 256];
     let mut remaining = 256usize;
+    let mut is_solid: Vec<bool> = Vec::new();
     for (&sy, sec) in chunk.sections.iter().rev() {
         if sec.is_all_air() {
+            continue;
+        }
+        is_solid.clear();
+        let mut any_solid = false;
+        for &bid in &sec.palette {
+            let solid = !reg.get_meta(bid).is_air;
+            is_solid.push(solid);
+            any_solid |= solid;
+        }
+        if !any_solid {
             continue;
         }
         let base_y = sy * 16;
@@ -1275,7 +1287,12 @@ fn compute_fast_heightmap(chunk: &mut Chunk) {
                 let row = z << 4;
                 for x in 0..16 {
                     let col = row | x;
-                    if !found[col] && sec.indices[yz_off | x] != 0 {
+                    if !found[col]
+                        && is_solid
+                            .get(sec.indices[yz_off | x] as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
                         chunk.heightmap[col] = wy;
                         found[col] = true;
                         remaining -= 1;

@@ -327,12 +327,6 @@ pub fn mesh_chunk_compare(
         sb.collect_target_section_ys(&mut section_ys);
     }
 
-    // Disable underground cave culling when hide_matching is active so underground diffs show up.
-    let mut effective_opts = opts;
-    if cmp.hide_matching {
-        effective_opts.cull_underground = false;
-    }
-
     for sy in section_ys {
         // O(1) fast path for byte-identical sections in Diff mode when chunk-aligned
         if cmp.view_mode == CompareViewMode::Diff
@@ -346,11 +340,11 @@ pub fn mesh_chunk_compare(
             if cmp.hide_matching {
                 continue;
             }
-            mesh_section_into(sa, sy, reg, effective_opts, &mut out);
+            mesh_section_into(sa, sy, reg, opts, &mut out);
             continue;
         }
 
-        mesh_section_compare_into(target_pos, snap_a, snap_b, sy, reg, effective_opts, cmp, &mut out);
+        mesh_section_compare_into(target_pos, snap_a, snap_b, sy, reg, opts, cmp, &mut out);
     }
 
     out
@@ -487,7 +481,7 @@ fn mesh_section_compare_into(
                         continue;
                     }
 
-                    let fast_leaves = opts.fast_leaves || opts.cull_underground;
+                    let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
                     let is_trans = !opts.rough_graphics && meta.is_translucent;

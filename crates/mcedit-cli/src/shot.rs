@@ -879,7 +879,6 @@ pub fn execute_shot(
         rough_graphics: req.rough_graphics,
         show_hidden_ores: req.show_hidden_ores,
         hide_barriers: !req.show_barriers,
-        cull_underground: false,
     };
 
     let (mode, cams) = resolve_cameras(ctx, dim, req)?;

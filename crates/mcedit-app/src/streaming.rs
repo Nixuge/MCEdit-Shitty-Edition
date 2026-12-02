@@ -57,7 +57,6 @@ pub(crate) struct StreamContext<'a> {
 /// VRAM budget synchronization, and the world-locked 4-state floor chunk grid.
 pub(crate) struct ChunkStreamer {
     lod0_meshed: AHashSet<(DimensionId, ChunkPos)>,
-    lod0_surface_only: AHashSet<(DimensionId, ChunkPos)>,
     lod0_inflight: AHashSet<(DimensionId, ChunkPos)>,
     lod0_priority_queue: VecDeque<ChunkPos>,
     lod_regions_meshed: AHashMap<(DimensionId, i32, i32), u8>,
@@ -77,7 +76,6 @@ pub(crate) struct ChunkStreamer {
     spiral_lod0_offsets: Vec<(i32, i32)>,
     spiral_cursor: usize,
     last_lod0_cam_cp: Option<ChunkPos>,
-    last_surface_upgrade_state: Option<(DimensionId, ChunkPos, bool)>,
     last_evict_state: Option<EvictState>,
     last_lod_scan_state: Option<LodScanState>,
     lod_schedule_dirty: bool,
@@ -100,7 +98,6 @@ impl ChunkStreamer {
         let (mesh_tx, mesh_rx) = mpsc::channel();
         Self {
             lod0_meshed: AHashSet::new(),
-            lod0_surface_only: AHashSet::new(),
             lod0_inflight: AHashSet::new(),
             lod0_priority_queue: VecDeque::new(),
             lod_regions_meshed: AHashMap::new(),
@@ -119,7 +116,6 @@ impl ChunkStreamer {
             spiral_lod0_offsets: Vec::new(),
             spiral_cursor: 0,
             last_lod0_cam_cp: None,
-            last_surface_upgrade_state: None,
             last_evict_state: None,
             last_lod_scan_state: None,
             lod_schedule_dirty: true,
@@ -169,7 +165,6 @@ impl ChunkStreamer {
     pub fn on_camera_teleported(&mut self) {
         self.spiral_cursor = 0;
         self.last_lod0_cam_cp = None;
-        self.last_surface_upgrade_state = None;
         self.last_evict_state = None;
         self.last_lod_scan_state = None;
         self.lod_schedule_dirty = true;
@@ -226,7 +221,6 @@ impl ChunkStreamer {
             let rz8 = pos.cz().div_euclid(8);
 
             self.lod0_meshed.remove(&(dim, pos));
-            self.lod0_surface_only.remove(&(dim, pos));
             self.lod0_inflight.remove(&(dim, pos));
             cache_w.remove(&(dim, pos));
             self.lod_regions_meshed.remove(&(dim, rx8, rz8));
@@ -263,7 +257,6 @@ impl ChunkStreamer {
         while self.mesh_rx.try_recv().is_ok() {}
         renderer.clear_all_meshes();
         self.lod0_meshed.clear();
-        self.lod0_surface_only.clear();
         self.lod0_inflight.clear();
         self.lod0_priority_queue.clear();
         self.lod_regions_meshed.clear();
@@ -274,7 +267,6 @@ impl ChunkStreamer {
         self.loaded_chunks_for_grid.clear();
         self.spiral_cursor = 0;
         self.last_lod0_cam_cp = None;
-        self.last_surface_upgrade_state = None;
         self.last_evict_state = None;
         self.last_lod_scan_state = None;
         self.lod_schedule_dirty = true;
@@ -309,7 +301,6 @@ impl ChunkStreamer {
             return;
         }
         for cp in evicted_lod0 {
-            self.lod0_surface_only.remove(&(dim, cp));
             if self.lod0_meshed.remove(&(dim, cp)) {
                 let rx8 = cp.cx().div_euclid(8);
                 let rz8 = cp.cz().div_euclid(8);
@@ -644,7 +635,6 @@ impl ChunkStreamer {
                 for cp in to_evict_lod0 {
                     renderer.remove_chunk_lod0_only(cp);
                     self.lod0_meshed.remove(&(dim, cp));
-                    self.lod0_surface_only.remove(&(dim, cp));
                 }
                 self.lod_schedule_dirty = true;
             }
@@ -701,36 +691,6 @@ impl ChunkStreamer {
                 || compare_wb_ref
                     .is_some_and(|wb| wb.any_chunk_overlapping_a(dim, cp, &cmp_cfg_live))
         };
-
-        // Upgrade any distant surface-only chunks when camera enters 16-chunk range or drops below Y=40.
-        // Gated on `(dim, cam_cp, cam_underground)` so we don't scan `lod0_surface_only` every frame.
-        if !self.lod0_surface_only.is_empty() {
-            let cam_underground = ctx.camera.pos.y <= 40.0;
-            let upgrade_state = (dim, cam_cp, cam_underground);
-            if self.last_surface_upgrade_state != Some(upgrade_state) {
-                self.last_surface_upgrade_state = Some(upgrade_state);
-                let to_upgrade: Vec<ChunkPos> = self
-                    .lod0_surface_only
-                    .iter()
-                    .filter_map(|&(d, cp)| {
-                        if d != dim {
-                            return None;
-                        }
-                        if cam_underground {
-                            return Some(cp);
-                        }
-                        let dx = cp.cx() - cam_cp.cx();
-                        let dz = cp.cz() - cam_cp.cz();
-                        (dx * dx + dz * dz <= 16 * 16).then_some(cp)
-                    })
-                    .collect();
-                for cp in to_upgrade {
-                    self.lod0_surface_only.remove(&(dim, cp));
-                    self.lod0_meshed.remove(&(dim, cp));
-                    self.lod0_priority_queue.push_back(cp);
-                }
-            }
-        }
 
         let mut urgent_targets: Vec<ChunkPos> = Vec::new();
         while let Some(cp) = self.lod0_priority_queue.pop_front() {
@@ -856,33 +816,7 @@ impl ChunkStreamer {
                 rough_graphics: ctx.config.rough_graphics,
                 show_hidden_ores: ctx.config.show_hidden_ores,
                 hide_barriers: !ctx.config.show_barriers,
-                cull_underground: false,
             };
-            let cam_above_ground = ctx.camera.pos.y > 40.0;
-            let mut inserted_surface_only = false;
-            let batch_cull_flags: Vec<(ChunkPos, bool)> = batch_targets
-                .iter()
-                .map(|&cp| {
-                    let dx = cp.cx() - cam_cp.cx();
-                    let dz = cp.cz() - cam_cp.cz();
-                    let cull_ug = cmp_batch.is_none()
-                        && !is_urgent
-                        && dim == DimensionId::Overworld
-                        && cam_above_ground
-                        && !ctx.config.show_hidden_ores
-                        && dx * dx + dz * dz > 16 * 16;
-                    if cull_ug {
-                        self.lod0_surface_only.insert((dim, cp));
-                        inserted_surface_only = true;
-                    } else {
-                        self.lod0_surface_only.remove(&(dim, cp));
-                    }
-                    (cp, cull_ug)
-                })
-                .collect();
-            if inserted_surface_only {
-                self.last_surface_upgrade_state = None;
-            }
 
             rayon::spawn(move || {
                 let abort_batch = |targets: &[ChunkPos]| {
@@ -1025,7 +959,7 @@ impl ChunkStreamer {
                     return;
                 }
 
-                batch_cull_flags.into_par_iter().for_each(|(cp, cull_ug)| {
+                batch_targets.into_par_iter().for_each(|cp| {
                     if active_gen.load(Ordering::Relaxed) != task_gen {
                         if is_urgent {
                             urgent_near.fetch_sub(1, Ordering::Relaxed);
@@ -1098,8 +1032,6 @@ impl ChunkStreamer {
                             south,
                             north,
                         });
-                        let mut opts = mesh_opts;
-                        opts.cull_underground = cull_ug;
                         let mesh = {
                             let reg = reg_arc.read();
                             mesh_chunk_compare(
@@ -1107,7 +1039,7 @@ impl ChunkStreamer {
                                 snap_a.as_ref(),
                                 snap_b.as_ref(),
                                 &reg,
-                                opts,
+                                mesh_opts,
                                 *cmp_cfg,
                             )
                         };
@@ -1150,11 +1082,9 @@ impl ChunkStreamer {
                         south,
                         north,
                     };
-                    let mut opts = mesh_opts;
-                    opts.cull_underground = cull_ug;
                     let mesh = {
                         let reg = reg_arc.read();
-                        mesh_chunk_full(&snap, &reg, opts)
+                        mesh_chunk_full(&snap, &reg, mesh_opts)
                     };
                     if is_urgent {
                         urgent_near.fetch_sub(1, Ordering::Relaxed);
