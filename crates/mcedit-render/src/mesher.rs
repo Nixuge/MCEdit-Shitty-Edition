@@ -1,4 +1,4 @@
-use crate::atlas::{LodColorTable, TextureAtlas, should_tint_face};
+use crate::atlas::{CLEAR_GLASS_BORDER_TILE, LodColorTable, TextureAtlas, should_tint_face};
 use bytemuck::{Pod, Zeroable};
 use mcedit_core::{
     BlockMeta, BlockRegistry, BlockShape, BlockState, BlockStateId, Chunk, ChunkSection, Face,
@@ -218,10 +218,10 @@ impl SectionMeshData {
         self.diff_gray_b.append(&other.diff_gray_b);
     }
 
-    fn bucket_for(&mut self, meta: &BlockMeta, fast_leaves: bool) -> &mut MeshBucket {
-        if meta.is_translucent {
+    fn bucket_for(&mut self, meta: &BlockMeta, opts: MeshOptions) -> &mut MeshBucket {
+        if meta.is_translucent || (opts.clear_glass && meta.is_glass) {
             &mut self.translucent
-        } else if meta.shape == BlockShape::Leaves && fast_leaves {
+        } else if meta.shape == BlockShape::Leaves && opts.fast_leaves {
             &mut self.opaque
         } else if meta.is_alpha_cutout {
             &mut self.alpha_cutout
@@ -269,6 +269,20 @@ impl ChunkNeighborSnapshot {
         }
     }
 
+    /// Like `get_block`, but returns `AIR` for diagonal out-of-chunk coordinates where both X and Z
+    /// cross chunk boundaries (safe for connected-texture neighbor queries).
+    pub fn get_block_safe(&self, wx_local: i32, wy: i32, wz_local: i32) -> BlockStateId {
+        let ox = !(0..16).contains(&wx_local);
+        let oz = !(0..16).contains(&wz_local);
+        if ox && oz {
+            return BlockStateId::AIR;
+        }
+        if !(-16..32).contains(&wx_local) || !(-16..32).contains(&wz_local) {
+            return BlockStateId::AIR;
+        }
+        self.get_block(wx_local, wy, wz_local)
+    }
+
     pub fn get_light(&self, wx_local: i32, wy: i32, wz_local: i32) -> u8 {
         let min_y = self.center.min_y();
         let max_y = self.center.max_y();
@@ -303,6 +317,7 @@ impl ChunkNeighborSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeshOptions {
     pub fast_leaves: bool,
+    pub clear_glass: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub hide_barriers: bool,
@@ -535,7 +550,8 @@ pub(crate) fn mesh_section_into(
                     let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
-                    let is_trans = !opts.rough_graphics && meta.is_translucent;
+                    let is_trans = !opts.rough_graphics
+                        && (meta.is_translucent || (opts.clear_glass && meta.is_glass));
 
                     let nx = lx as i32 + n.x;
                     let ny = ly as i32 + n.y;
@@ -550,7 +566,9 @@ pub(crate) fn mesh_section_into(
                                 grid[cell_idx] = GreedyCubeFace::default();
                                 continue;
                             }
-                        } else if is_trans && (nb == id || (meta.is_liquid && nmeta.is_liquid)) {
+                        } else if (is_trans || meta.is_glass)
+                            && (nb == id || (meta.is_liquid && nmeta.is_liquid))
+                        {
                             grid[cell_idx] = GreedyCubeFace::default();
                             continue;
                         }
@@ -572,7 +590,7 @@ pub(crate) fn mesh_section_into(
                         } else {
                             4
                         }
-                    } else if meta.is_translucent {
+                    } else if is_trans {
                         3
                     } else if meta.shape == BlockShape::Leaves && fast_leaves {
                         1
@@ -595,6 +613,24 @@ pub(crate) fn mesh_section_into(
                         color,
                         bucket_kind,
                     };
+                    if opts.clear_glass && !opts.rough_graphics && meta.is_glass {
+                        let (ua, va) = face_tangent_axes(face);
+                        let wy = base_y + ly as i32;
+                        emit_connected_glass_borders(
+                            &mut out.translucent,
+                            face,
+                            [cx_off + lx as f32, wy as f32, cz_off + lz as f32],
+                            meta,
+                            light,
+                            |du, dv| {
+                                let qx = lx as i32 + ua.0 * du + va.0 * dv;
+                                let qy = wy + ua.1 * du + va.1 * dv;
+                                let qz = lz as i32 + ua.2 * du + va.2 * dv;
+                                snap.get_block_safe(qx, qy, qz) == id
+                                    && snap.get_block_safe(qx + n.x, qy + n.y, qz + n.z) != id
+                            },
+                        );
+                    }
                     any_in_slice = true;
                 }
             }
@@ -724,7 +760,7 @@ pub(crate) fn mesh_section_into(
                 let light = snap.get_light(lx as i32, wy, lz as i32);
                 let state = reg.get_state(id);
                 let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);
-                let bucket = non_cube_bucket(out, meta, opts.fast_leaves);
+                let bucket = non_cube_bucket(out, meta, opts);
                 emit_non_cube_shape(world_pos, light, state, meta, bucket, fence_mask);
             }
         }
@@ -814,12 +850,10 @@ pub(crate) fn connects_to_fence(meta: &BlockMeta) -> bool {
 pub(crate) fn non_cube_bucket<'a>(
     out: &'a mut SectionMeshData,
     meta: &BlockMeta,
-    fast_leaves: bool,
+    opts: MeshOptions,
 ) -> &'a mut MeshBucket {
     match meta.shape {
-        BlockShape::Slab | BlockShape::Stairs | BlockShape::Pane => {
-            out.bucket_for(meta, fast_leaves)
-        }
+        BlockShape::Slab | BlockShape::Stairs | BlockShape::Pane => out.bucket_for(meta, opts),
         BlockShape::SnowLayer | BlockShape::WallSign | BlockShape::SignPost => &mut out.opaque,
         _ => &mut out.alpha_cutout,
     }
@@ -1124,6 +1158,98 @@ pub(crate) fn emit_box_all_faces(
 pub(crate) fn is_ore(reg: &BlockRegistry, id: BlockStateId) -> bool {
     let name = &reg.get_state(id).name;
     name.ends_with("_ore")
+}
+
+#[inline]
+pub(crate) fn face_tangent_axes(face: Face) -> ((i32, i32, i32), (i32, i32, i32)) {
+    match face {
+        Face::East | Face::West => ((0, 0, 1), (0, 1, 0)),
+        Face::Up | Face::Down => ((1, 0, 0), (0, 0, 1)),
+        Face::South | Face::North => ((1, 0, 0), (0, 1, 0)),
+    }
+}
+
+/// Emits crisp 1px connected outer border strips (and concave inner-corner dots) on a Clear Glass
+/// face — only along edges where the neighbor is NOT coplanar matching glass.
+pub(crate) fn emit_connected_glass_borders(
+    bucket: &mut MeshBucket,
+    face: Face,
+    origin: [f32; 3],
+    meta: &BlockMeta,
+    light: u8,
+    is_connected: impl Fn(i32, i32) -> bool,
+) {
+    let conn_u_neg = is_connected(-1, 0);
+    let conn_u_pos = is_connected(1, 0);
+    let conn_v_neg = is_connected(0, -1);
+    let conn_v_pos = is_connected(0, 1);
+
+    let dir_shade = match face {
+        Face::Up => 1.0,
+        Face::North | Face::South => 0.80,
+        Face::East | Face::West => 0.68,
+        Face::Down => 0.50,
+    };
+    let f = dir_shade * (light.clamp(4, 15) as f32 / 15.0);
+    let (base_rgb, alpha) = if meta.is_translucent {
+        let mix = |c: u8| -> f32 { (c as f32) + (255.0 - c as f32) * 0.55 };
+        (
+            [
+                mix(meta.map_color[0]),
+                mix(meta.map_color[1]),
+                mix(meta.map_color[2]),
+            ],
+            175u8,
+        )
+    } else {
+        ([242.0, 250.0, 255.0], 190u8)
+    };
+    let color = [
+        (base_rgb[0] * f).clamp(0.0, 255.0) as u8,
+        (base_rgb[1] * f).clamp(0.0, 255.0) as u8,
+        (base_rgb[2] * f).clamp(0.0, 255.0) as u8,
+        alpha,
+    ];
+    let uv = TextureAtlas::tile_uv(CLEAR_GLASS_BORDER_TILE);
+    let [wx, wy, wz] = origin;
+
+    let mut push_rect = |u0: f32, v0: f32, u1: f32, v1: f32| {
+        let (min, max) = match face {
+            Face::East | Face::West => ([wx, wy + v0, wz + u0], [wx + 1.0, wy + v1, wz + u1]),
+            Face::Up | Face::Down => ([wx + u0, wy, wz + v0], [wx + u1, wy + 1.0, wz + v1]),
+            Face::South | Face::North => ([wx + u0, wy + v0, wz], [wx + u1, wy + v1, wz + 1.0]),
+        };
+        bucket.push_quad(unit_face_corners(face, min, max), uv, color);
+    };
+
+    const T: f32 = 1.0 / 16.0;
+    if !conn_u_neg {
+        push_rect(0.0, 0.0, T, 1.0);
+    }
+    if !conn_u_pos {
+        push_rect(1.0 - T, 0.0, 1.0, 1.0);
+    }
+    let trim_u0 = if !conn_u_neg { T } else { 0.0 };
+    let trim_u1 = if !conn_u_pos { 1.0 - T } else { 1.0 };
+    if !conn_v_neg && trim_u1 > trim_u0 {
+        push_rect(trim_u0, 0.0, trim_u1, T);
+    }
+    if !conn_v_pos && trim_u1 > trim_u0 {
+        push_rect(trim_u0, 1.0 - T, trim_u1, 1.0);
+    }
+
+    if conn_u_neg && conn_v_neg && !is_connected(-1, -1) {
+        push_rect(0.0, 0.0, T, T);
+    }
+    if conn_u_pos && conn_v_neg && !is_connected(1, -1) {
+        push_rect(1.0 - T, 0.0, 1.0, T);
+    }
+    if conn_u_neg && conn_v_pos && !is_connected(-1, 1) {
+        push_rect(0.0, 1.0 - T, T, 1.0);
+    }
+    if conn_u_pos && conn_v_pos && !is_connected(1, 1) {
+        push_rect(1.0 - T, 1.0 - T, 1.0, 1.0);
+    }
 }
 
 #[inline]

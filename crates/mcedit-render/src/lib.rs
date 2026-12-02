@@ -790,4 +790,65 @@ mod tests {
         // Third quad (index 8..12) is the italic glyph: TL.x > BL.x along +X
         assert!(bucket.vertices[8].pos[0] > bucket.vertices[11].pos[0]);
     }
+
+    #[test]
+    fn clear_glass_atlas_and_mesher_emit_translucent_and_cull_shared_faces() {
+        let reg = BlockRegistry::with_pre113_defaults();
+        let atlas = TextureAtlas::load(None, true);
+
+        // Regular glass tile [1, 3]: translucent body + subtle corner ticks, NO baked-in tile border
+        let center_glass = *atlas.rgba.get_pixel(16 + 8, 48 + 8);
+        let edge_glass = *atlas.rgba.get_pixel(16 + 4, 48);
+        let tick_glass = *atlas.rgba.get_pixel(16 + 2, 48 + 3);
+        assert!(center_glass[3] > 0 && center_glass[3] < 96);
+        assert_eq!(edge_glass, center_glass);
+        assert!(tick_glass[3] > center_glass[3]);
+        // Border tile [31, 31] is pure white for connected outer border strips
+        assert_eq!(*atlas.rgba.get_pixel(31 * 16, 31 * 16), image::Rgba([255, 255, 255, 255]));
+        // All 16 stained glass tiles [0..16, 19] have clean translucent bodies without baked borders
+        for col in 0..16u32 {
+            let center = *atlas.rgba.get_pixel(col * 16 + 8, 19 * 16 + 8);
+            let edge = *atlas.rgba.get_pixel(col * 16 + 4, 19 * 16);
+            assert!(center[3] >= 32 && center[3] <= 140);
+            assert_eq!(edge, center);
+        }
+
+        // 2x2x1 glass wall: culls internal faces, greedy-merges body to 6 exterior quads,
+        // and emits connected outer borders ONLY along outer edges (none in the middle!)
+        let glass = reg.find_by_legacy(20, 0).unwrap();
+        assert!(reg.get_meta(glass).is_glass);
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        for dy in 0..2 {
+            for dx in 0..2 {
+                chunk.set_block(4 + dx, 64 + dy, 4, glass);
+            }
+        }
+        let snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let mesh = mesh_chunk_full(
+            &snap,
+            &reg,
+            MeshOptions {
+                clear_glass: true,
+                ..Default::default()
+            },
+        );
+        assert!(mesh.packed_cutout.is_empty());
+        // 2x2x1 prism body greedy-merges into 6 exterior faces
+        assert_eq!(mesh.packed_translucent.len(), 6);
+        // Connected border strips:
+        //   South (2x2): 4 corner blocks x 2 outer edges = 8
+        //   North (2x2): 8
+        //   East (1x2): 2 blocks x 3 outer edges = 6
+        //   West (1x2): 6
+        //   Up (2x1):   6
+        //   Down (2x1): 6
+        // Total = 40 outer border quads (vs 16*4=64 if internal seams had borders!)
+        assert_eq!(mesh.translucent.quad_count(), 40);
+    }
 }

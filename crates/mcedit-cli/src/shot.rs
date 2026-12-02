@@ -58,6 +58,7 @@ pub struct ShotRequest {
     pub show_barriers: bool,
     pub show_hidden_ores: bool,
     pub fast_leaves: bool,
+    pub clear_glass: bool,
     pub rough_graphics: bool,
     pub black_skybox: bool,
 }
@@ -97,6 +98,7 @@ impl Default for ShotRequest {
             show_barriers: false,
             show_hidden_ores: false,
             fast_leaves: false,
+            clear_glass: true,
             rough_graphics: false,
             black_skybox: false,
         }
@@ -867,6 +869,7 @@ pub fn execute_shot(
     gpu.sync_scene_key(SceneCacheKey {
         dim,
         fast_leaves: req.fast_leaves,
+        clear_glass: req.clear_glass,
         rough_graphics: req.rough_graphics,
         show_hidden_ores: req.show_hidden_ores,
         show_barriers: req.show_barriers,
@@ -876,6 +879,7 @@ pub fn execute_shot(
 
     let mesh_opts = MeshOptions {
         fast_leaves: req.fast_leaves,
+        clear_glass: req.clear_glass,
         rough_graphics: req.rough_graphics,
         show_hidden_ores: req.show_hidden_ores,
         hide_barriers: !req.show_barriers,
@@ -1048,6 +1052,7 @@ pub fn parse_shot_flag(
         "--show-barriers" => req.show_barriers = true,
         "--show-hidden-ores" => req.show_hidden_ores = true,
         "--fast-leaves" => req.fast_leaves = true,
+        "--clear-glass" => req.clear_glass = true,
         "--rough-graphics" => req.rough_graphics = true,
         "--black-skybox" => req.black_skybox = true,
         _ => return Ok(false),
@@ -1092,7 +1097,7 @@ pub fn run_shot_cli(args: &[String], default_2d: bool) -> Result<(), String> {
                        --highlight-box x1,y1,z1..x2,y2,z2\n  \
                        --resource-pack <pack.zip>\n  \
                        --sign-text / --no-sign-text, --chunk-borders, --floor-grid, --entities\n  \
-                       --show-barriers, --show-hidden-ores, --fast-leaves, --black-skybox\n  \
+                       --show-barriers, --show-hidden-ores, --fast-leaves, --clear-glass, --black-skybox\n  \
                        --dim overworld|nether|end|ID, --json"
                 );
                 return Ok(());
@@ -1118,6 +1123,7 @@ pub fn run_shot_cli(args: &[String], default_2d: bool) -> Result<(), String> {
         req.width,
         req.height,
         req.resource_pack.as_deref(),
+        req.clear_glass,
         &ctx.registry.read(),
     )?;
     let report = execute_shot(&mut ctx, &mut gpu, &req)?;

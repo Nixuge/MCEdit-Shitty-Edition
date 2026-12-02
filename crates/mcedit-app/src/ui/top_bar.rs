@@ -342,6 +342,13 @@ fn draw_in_window_menus(
         );
         menu_toggle(
             ui,
+            editor.config.clear_glass,
+            "Clear Glass",
+            MenuCommand::ToggleClearGlass,
+            &mut cmd,
+        );
+        menu_toggle(
+            ui,
             editor.config.rough_graphics,
             "Rough Graphics",
             MenuCommand::ToggleRoughGraphics,

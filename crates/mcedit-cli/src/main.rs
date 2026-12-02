@@ -265,15 +265,12 @@ mod tests {
 
         // 6. JSONL session roundtrip
         let mut gpu = None;
-        let mut pack = None;
-        let (resp, quit) =
-            handle_session_line(r#"{"op":"info"}"#, &mut ctx, &mut gpu, &mut pack, None);
+        let (resp, quit) = handle_session_line(r#"{"op":"info"}"#, &mut ctx, &mut gpu, None);
         assert!(!quit);
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["data"]["level_name"], "CliTestWorld");
 
-        let (resp_q, quit) =
-            handle_session_line(r#"{"op":"quit"}"#, &mut ctx, &mut gpu, &mut pack, None);
+        let (resp_q, quit) = handle_session_line(r#"{"op":"quit"}"#, &mut ctx, &mut gpu, None);
         assert!(quit);
         assert_eq!(resp_q["ok"], true);
     }
@@ -287,7 +284,7 @@ mod tests {
         build_fixture_world(&dir_b, Some(IVec3::new(10, 65, 10)));
 
         let mut ctx = WorldContext::open(&dir_a).unwrap();
-        let Ok(mut gpu) = HeadlessRenderer::new(320, 240, None, &ctx.registry.read()) else {
+        let Ok(mut gpu) = HeadlessRenderer::new(320, 240, None, false, &ctx.registry.read()) else {
             // Bare headless environment without any GPU or software rasterizer
             return;
         };

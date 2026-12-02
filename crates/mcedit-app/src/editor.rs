@@ -151,7 +151,7 @@ impl EditorState {
         mcedit_core::set_hide_barriers(!config.show_barriers);
         let registry = Arc::new(RwLock::new(BlockRegistry::with_pre113_defaults()));
         let lod_colors = {
-            let atlas = TextureAtlas::default_atlas();
+            let atlas = TextureAtlas::load(config.resource_pack_path.as_deref(), config.clear_glass);
             let reg = registry.read();
             Arc::new(atlas.build_lod_colors(&reg))
         };

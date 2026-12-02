@@ -178,6 +178,7 @@ mcedit-cli map  <world> -o <out.png> [options]
 | `--show-barriers` | `false` | Render invisible barrier blocks visibly. |
 | `--show-hidden-ores` | `false` | Highlight buried ores (culls stone/underground cover). |
 | `--fast-leaves` | `false` | Opaque leaves (faster, higher contrast). |
+| `--clear-glass` | `false` | Borderless, streak-free smooth tinted glass & stained glass. |
 | `--rough-graphics` | `false` | Disable smooth shading/details for simplified look. |
 | `--black-skybox` | `false` | Solid black background instead of sky gradient (good for high-contrast cutouts). |
 | `--json` | `false` | Print structured `ShotReport` JSON (paths, chunk counts, timing, and exact `CameraPoseJson` for every view). |
@@ -297,6 +298,7 @@ Keeps the opened world, decoded chunk cache, and headless GPU renderer (with upl
   "show_barriers": false,
   "show_hidden_ores": false,
   "fast_leaves": false,
+  "clear_glass": true,
   "rough_graphics": false,
   "black_skybox": false
 }

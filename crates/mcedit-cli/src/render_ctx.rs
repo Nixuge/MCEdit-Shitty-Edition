@@ -5,7 +5,7 @@ use mcedit_render::{
     CameraController, LodColorTable, LodRegionKey, OverlayMeshBuilder, SIGN_FONT_ATLAS_H,
     SIGN_FONT_ATLAS_W, TextureAtlas, WorldRenderer, build_sign_font_atlas_rgba,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Identifies which mesh cache configuration is currently uploaded to the GPU.
@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 pub struct SceneCacheKey {
     pub dim: DimensionId,
     pub fast_leaves: bool,
+    pub clear_glass: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub show_barriers: bool,
@@ -29,6 +30,8 @@ pub struct HeadlessRenderer {
     pub uploaded_lod0: AHashSet<(DimensionId, ChunkPos)>,
     pub uploaded_lods: AHashSet<(DimensionId, LodRegionKey)>,
     pub scene_key: Option<SceneCacheKey>,
+    loaded_pack: Option<PathBuf>,
+    clear_glass: bool,
     target_size: (u32, u32),
 }
 
@@ -37,6 +40,7 @@ impl HeadlessRenderer {
         width: u32,
         height: u32,
         resource_pack: Option<&Path>,
+        clear_glass: bool,
         reg: &BlockRegistry,
     ) -> Result<Self, String> {
         let w = width.max(1);
@@ -64,10 +68,7 @@ impl HeadlessRenderer {
         )
         .map_err(|e| format!("failed to create wgpu device: {e}"))?;
 
-        let atlas = match resource_pack {
-            Some(p) => TextureAtlas::from_resource_pack(p),
-            None => TextureAtlas::default_atlas(),
-        };
+        let atlas = TextureAtlas::load(resource_pack, clear_glass);
         let lod_colors = atlas.build_lod_colors(reg);
         let renderer = WorldRenderer::new(
             &device,
@@ -87,6 +88,8 @@ impl HeadlessRenderer {
             uploaded_lod0: AHashSet::new(),
             uploaded_lods: AHashSet::new(),
             scene_key: None,
+            loaded_pack: resource_pack.map(Path::to_path_buf),
+            clear_glass,
             target_size: (w, h),
         })
     }
@@ -101,14 +104,16 @@ impl HeadlessRenderer {
         }
     }
 
-    pub fn reload_resource_pack(&mut self, pack: Option<&Path>, reg: &BlockRegistry) {
-        let atlas = match pack {
-            Some(p) => TextureAtlas::from_resource_pack(p),
-            None => TextureAtlas::default_atlas(),
-        };
+    pub fn sync_atlas(&mut self, pack: Option<&Path>, clear_glass: bool, reg: &BlockRegistry) {
+        if self.loaded_pack.as_deref() == pack && self.clear_glass == clear_glass {
+            return;
+        }
+        let atlas = TextureAtlas::load(pack, clear_glass);
         self.lod_colors = atlas.build_lod_colors(reg);
         self.renderer
             .update_atlas(&self.device, &self.queue, &atlas);
+        self.loaded_pack = pack.map(Path::to_path_buf);
+        self.clear_glass = clear_glass;
         self.scene_key = None;
     }
 

@@ -197,6 +197,7 @@ pub struct BlockMeta {
     pub light_emission: u8,
     pub is_air: bool,
     pub is_barrier: bool,
+    pub is_glass: bool,
     pub is_liquid: bool,
     pub is_translucent: bool,
     pub is_alpha_cutout: bool,
@@ -218,6 +219,7 @@ impl Default for BlockMeta {
             light_emission: 0,
             is_air: false,
             is_barrier: false,
+            is_glass: false,
             is_liquid: false,
             is_translucent: false,
             is_alpha_cutout: false,
@@ -287,6 +289,7 @@ impl BlockRegistry {
             light_emission: 0,
             is_air: true,
             is_barrier: false,
+            is_glass: false,
             is_liquid: false,
             is_translucent: true,
             is_alpha_cutout: false,
@@ -352,6 +355,9 @@ impl BlockRegistry {
                 light_emission: def.brightness,
                 is_air,
                 is_barrier: def.name == "minecraft:barrier",
+                is_glass: def.block_type == "GLASS"
+                    || def.name == "minecraft:glass_pane"
+                    || def.name == "minecraft:stained_glass_pane",
                 is_liquid,
                 is_translucent,
                 is_alpha_cutout,
@@ -380,6 +386,7 @@ impl BlockRegistry {
         let alias_from_legacy: &[(&str, u16, u8, &str)] = &[
             ("minecraft:cave_air", 0, 0, "Cave Air"),
             ("minecraft:void_air", 0, 0, "Void Air"),
+            ("minecraft:tinted_glass", 95, 15, "Tinted Glass"),
             ("minecraft:grass_block", 2, 0, "Grass Block"),
             ("minecraft:coarse_dirt", 3, 1, "Coarse Dirt"),
             ("minecraft:podzol", 3, 2, "Podzol"),

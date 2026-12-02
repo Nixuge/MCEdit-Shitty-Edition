@@ -442,6 +442,17 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
         accent_rgb,
     )
     .changed();
+    if accent_checkbox(
+        ui,
+        &mut editor.config.clear_glass,
+        "Clear Glass",
+        accent_rgb,
+    )
+    .changed()
+    {
+        editor.pending_atlas_reload = Some(editor.config.resource_pack_path.clone());
+        changed = true;
+    }
     mesh_changed |= accent_checkbox(
         ui,
         &mut editor.config.rough_graphics,

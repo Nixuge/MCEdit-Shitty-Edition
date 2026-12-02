@@ -1,10 +1,10 @@
 use crate::atlas::LodColorTable;
 use crate::mesher::{
     ChunkNeighborSnapshot, FENCE_DIRS, GreedySliceQuad, LodTileOccupancy, MeshBucket, MeshOptions,
-    PackedCubeQuad, SectionMeshData, connects_to_fence, emit_lod_voxel_faces, emit_non_cube_shape,
-    greedy_merge_2d, is_cube_shape, is_ore, mesh_chunk_full, mesh_lod_overhead_tile,
-    mesh_lod_voxel_tile, mesh_section_into, non_cube_bucket, push_unpacked_greedy_face, scale_rgb,
-    shaded_color, unit_face_corners,
+    PackedCubeQuad, SectionMeshData, connects_to_fence, emit_connected_glass_borders,
+    emit_lod_voxel_faces, emit_non_cube_shape, face_tangent_axes, greedy_merge_2d, is_cube_shape,
+    is_ore, mesh_chunk_full, mesh_lod_overhead_tile, mesh_lod_voxel_tile, mesh_section_into,
+    non_cube_bucket, push_unpacked_greedy_face, scale_rgb, shaded_color, unit_face_corners,
 };
 use mcedit_core::{
     BlockRegistry, BlockShape, BlockStateId, Chunk, ChunkPos, CompareConfig, CompareViewMode,
@@ -425,7 +425,7 @@ fn mesh_section_compare_into(
         }
         let wy = base_y + ly;
         let a_id = snap_a
-            .map(|s| s.get_block(lx, wy, lz))
+            .map(|s| s.get_block_safe(lx, wy, lz))
             .unwrap_or(BlockStateId::AIR);
         let b_id = snap_b
             .map(|s| s.get_block(lx, wy, lz))
@@ -484,7 +484,8 @@ fn mesh_section_compare_into(
                     let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
-                    let is_trans = !opts.rough_graphics && meta.is_translucent;
+                    let is_trans = !opts.rough_graphics
+                        && (meta.is_translucent || (opts.clear_glass && meta.is_glass));
 
                     let nx = lx as i32 + n.x;
                     let ny = ly as i32 + n.y;
@@ -529,7 +530,7 @@ fn mesh_section_compare_into(
                                 grid[cell_idx] = CompareGreedyFace::default();
                                 continue;
                             }
-                        } else if is_trans
+                        } else if (is_trans || meta.is_glass)
                             && nslot == slot
                             && (nb == id || (meta.is_liquid && nmeta.is_liquid))
                         {
@@ -555,7 +556,7 @@ fn mesh_section_compare_into(
                         } else {
                             4
                         }
-                    } else if meta.is_translucent {
+                    } else if is_trans {
                         3
                     } else if meta.shape == BlockShape::Leaves && fast_leaves {
                         1
@@ -579,6 +580,32 @@ fn mesh_section_compare_into(
                         bucket_kind,
                         diff_slot: slot,
                     };
+                    if opts.clear_glass
+                        && !opts.rough_graphics
+                        && meta.is_glass
+                        && slot == SLOT_MATCH
+                    {
+                        let (ua, va) = face_tangent_axes(face);
+                        let wy = base_y + ly as i32;
+                        emit_connected_glass_borders(
+                            &mut out.translucent,
+                            face,
+                            [cx_off + lx as f32, wy as f32, cz_off + lz as f32],
+                            meta,
+                            light,
+                            |du, dv| {
+                                let qx = lx as i32 + ua.0 * du + va.0 * dv;
+                                let qy = ly as i32 + ua.1 * du + va.1 * dv;
+                                let qz = lz as i32 + ua.2 * du + va.2 * dv;
+                                let (qid, qslot) = get_cell(qx, qy, qz);
+                                if qslot != slot || qid != id {
+                                    return false;
+                                }
+                                let (fid, fslot) = get_cell(qx + n.x, qy + n.y, qz + n.z);
+                                !(fslot == slot && fid == id)
+                            },
+                        );
+                    }
                     any_in_slice = true;
                 }
             }
@@ -720,7 +747,7 @@ fn mesh_section_compare_into(
                     SLOT_MISMATCH_RED => &mut out.diff_red,
                     SLOT_ONLY_A_GRAY => &mut out.diff_gray_a,
                     SLOT_ONLY_B_GRAY => &mut out.diff_gray_b,
-                    _ => non_cube_bucket(out, meta, opts.fast_leaves),
+                    _ => non_cube_bucket(out, meta, opts),
                 };
                 let state = reg.get_state(id);
                 let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);

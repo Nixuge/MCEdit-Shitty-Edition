@@ -104,22 +104,28 @@ fn default_max_dist() -> f32 {
 
 fn ensure_gpu<'a>(
     gpu: &'a mut Option<HeadlessRenderer>,
-    loaded_pack: &mut Option<PathBuf>,
     width: u32,
     height: u32,
     req_pack: Option<&Path>,
     default_pack: Option<&Path>,
+    clear_glass: bool,
     ctx: &WorldContext,
 ) -> Result<&'a mut HeadlessRenderer, String> {
     let want_pack = req_pack.or(default_pack);
     if gpu.is_none() {
         let reg = ctx.registry.read();
-        *gpu = Some(HeadlessRenderer::new(width, height, want_pack, &reg)?);
-        *loaded_pack = want_pack.map(Path::to_path_buf);
-    } else if loaded_pack.as_deref() != want_pack {
+        *gpu = Some(HeadlessRenderer::new(
+            width,
+            height,
+            want_pack,
+            clear_glass,
+            &reg,
+        )?);
+    } else {
         let reg = ctx.registry.read();
-        gpu.as_mut().unwrap().reload_resource_pack(want_pack, &reg);
-        *loaded_pack = want_pack.map(Path::to_path_buf);
+        gpu.as_mut()
+            .unwrap()
+            .sync_atlas(want_pack, clear_glass, &reg);
     }
     Ok(gpu.as_mut().unwrap())
 }
@@ -129,7 +135,6 @@ pub fn handle_session_line(
     line: &str,
     ctx: &mut WorldContext,
     gpu: &mut Option<HeadlessRenderer>,
-    loaded_pack: &mut Option<PathBuf>,
     default_pack: Option<&Path>,
 ) -> (serde_json::Value, bool) {
     let op: SessionOp = match serde_json::from_str(line) {
@@ -262,11 +267,11 @@ pub fn handle_session_line(
         SessionOp::Shot(req) => {
             let g = ensure_gpu(
                 gpu,
-                loaded_pack,
                 req.width,
                 req.height,
                 req.resource_pack.as_deref(),
                 default_pack,
+                req.clear_glass,
                 ctx,
             )?;
             let rep = execute_shot(ctx, g, &req)?;
@@ -276,11 +281,11 @@ pub fn handle_session_line(
             req.mode = "2d".to_string();
             let g = ensure_gpu(
                 gpu,
-                loaded_pack,
                 req.width,
                 req.height,
                 req.resource_pack.as_deref(),
                 default_pack,
+                req.clear_glass,
                 ctx,
             )?;
             let rep = execute_shot(ctx, g, &req)?;
@@ -290,11 +295,11 @@ pub fn handle_session_line(
             let g = if req.shot.output.is_some() {
                 Some(ensure_gpu(
                     gpu,
-                    loaded_pack,
                     req.shot.width,
                     req.shot.height,
                     req.shot.resource_pack.as_deref(),
                     default_pack,
+                    req.shot.clear_glass,
                     ctx,
                 )?)
             } else {
@@ -348,7 +353,6 @@ pub fn run_session_cli(args: &[String]) -> Result<(), String> {
     let path = world_path.ok_or("missing <world> path (see `mcedit-cli session --help`)")?;
     let mut ctx = WorldContext::open(Path::new(&path))?;
     let mut gpu: Option<HeadlessRenderer> = None;
-    let mut loaded_pack: Option<PathBuf> = None;
 
     let mut stdout = std::io::stdout().lock();
     let ready = serde_json::json!({
@@ -367,13 +371,7 @@ pub fn run_session_cli(args: &[String]) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let (resp, quit) = handle_session_line(
-            trimmed,
-            &mut ctx,
-            &mut gpu,
-            &mut loaded_pack,
-            default_pack.as_deref(),
-        );
+        let (resp, quit) = handle_session_line(trimmed, &mut ctx, &mut gpu, default_pack.as_deref());
         writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
         if quit {

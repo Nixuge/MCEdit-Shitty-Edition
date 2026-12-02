@@ -24,6 +24,7 @@ pub enum MenuCommand {
     Deselect,
     Toggle2DView,
     ToggleFastLeaves,
+    ToggleClearGlass,
     ToggleRoughGraphics,
     ToggleHiddenOres,
     ToggleBarriers,
@@ -63,6 +64,7 @@ impl MenuCommand {
             Self::Deselect => "edit.deselect",
             Self::Toggle2DView => "view.chunk_2d",
             Self::ToggleFastLeaves => "view.fast_leaves",
+            Self::ToggleClearGlass => "view.clear_glass",
             Self::ToggleRoughGraphics => "view.rough_graphics",
             Self::ToggleHiddenOres => "view.hidden_ores",
             Self::ToggleBarriers => "view.barriers",
@@ -102,6 +104,7 @@ impl MenuCommand {
             "edit.deselect" => Some(Self::Deselect),
             "view.chunk_2d" => Some(Self::Toggle2DView),
             "view.fast_leaves" => Some(Self::ToggleFastLeaves),
+            "view.clear_glass" => Some(Self::ToggleClearGlass),
             "view.rough_graphics" => Some(Self::ToggleRoughGraphics),
             "view.hidden_ores" => Some(Self::ToggleHiddenOres),
             "view.barriers" => Some(Self::ToggleBarriers),
@@ -134,6 +137,7 @@ pub struct MenuSyncState {
     pub has_selection: bool,
     pub has_clipboard: bool,
     pub fast_leaves: bool,
+    pub clear_glass: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub show_barriers: bool,
@@ -162,6 +166,7 @@ impl MenuSyncState {
             has_selection: editor.selection.box_.is_some(),
             has_clipboard: !editor.copy_stack.is_empty(),
             fast_leaves: editor.config.fast_leaves,
+            clear_glass: editor.config.clear_glass,
             rough_graphics: editor.config.rough_graphics,
             show_hidden_ores: editor.config.show_hidden_ores,
             show_barriers: editor.config.show_barriers,
@@ -195,6 +200,7 @@ pub struct NativeMenuBar {
     delete_item: MenuItem,
     view_2d_item: CheckMenuItem,
     fast_leaves_item: CheckMenuItem,
+    clear_glass_item: CheckMenuItem,
     rough_graphics_item: CheckMenuItem,
     hidden_ores_item: CheckMenuItem,
     barriers_item: CheckMenuItem,
@@ -357,6 +363,13 @@ impl NativeMenuBar {
             config.fast_leaves,
             None,
         );
+        let clear_glass_item = CheckMenuItem::with_id(
+            MenuCommand::ToggleClearGlass.id(),
+            "Clear Glass",
+            true,
+            config.clear_glass,
+            None,
+        );
         let rough_graphics_item = CheckMenuItem::with_id(
             MenuCommand::ToggleRoughGraphics.id(),
             "Rough Graphics",
@@ -474,6 +487,7 @@ impl NativeMenuBar {
                 &view_2d_item,
                 &PredefinedMenuItem::separator(),
                 &fast_leaves_item,
+                &clear_glass_item,
                 &rough_graphics_item,
                 &hidden_ores_item,
                 &barriers_item,
@@ -527,6 +541,7 @@ impl NativeMenuBar {
             delete_item,
             view_2d_item,
             fast_leaves_item,
+            clear_glass_item,
             rough_graphics_item,
             hidden_ores_item,
             barriers_item,
@@ -560,6 +575,7 @@ impl NativeMenuBar {
         self.trace_item.set_checked(state.tracing);
         self.view_2d_item.set_checked(state.is_2d);
         self.fast_leaves_item.set_checked(state.fast_leaves);
+        self.clear_glass_item.set_checked(state.clear_glass);
         self.rough_graphics_item.set_checked(state.rough_graphics);
         self.hidden_ores_item.set_checked(state.show_hidden_ores);
         self.barriers_item.set_checked(state.show_barriers);
@@ -608,6 +624,7 @@ mod tests {
             MenuCommand::Deselect,
             MenuCommand::Toggle2DView,
             MenuCommand::ToggleFastLeaves,
+            MenuCommand::ToggleClearGlass,
             MenuCommand::ToggleRoughGraphics,
             MenuCommand::ToggleHiddenOres,
             MenuCommand::ToggleBarriers,

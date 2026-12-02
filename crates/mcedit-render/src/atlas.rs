@@ -10,6 +10,8 @@ pub const DEFAULT_TERRAIN_PNG: &[u8] = include_bytes!("../../../assets/terrain.p
 pub const ATLAS_SIZE: u32 = 512;
 pub const TILE_SIZE: u32 = 16;
 pub const GRID_DIM: u32 = ATLAS_SIZE / TILE_SIZE; // 32
+/// Unused atlas slot filled with pure white when Clear Glass is active, used for connected 1px outer borders.
+pub const CLEAR_GLASS_BORDER_TILE: [u8; 2] = [31, 31];
 
 /// Precomputed per-block visual properties for distant LOD meshing,
 /// sampled directly from the active `TextureAtlas` so LOD colors match 3D textures.
@@ -74,6 +76,7 @@ pub fn should_tint_face(meta: &BlockMeta, face: Face) -> bool {
 
 pub struct TextureAtlas {
     pub rgba: RgbaImage,
+    pub clear_glass: bool,
 }
 
 impl TextureAtlas {
@@ -86,7 +89,10 @@ impl TextureAtlas {
         } else {
             image::imageops::resize(&img, ATLAS_SIZE, ATLAS_SIZE, FilterType::Nearest)
         };
-        Self { rgba }
+        Self {
+            rgba,
+            clear_glass: true,
+        }
     }
 
     /// Loads default atlas and overlays any matching block textures from a Minecraft resource pack (`.zip` or directory).
@@ -108,6 +114,49 @@ impl TextureAtlas {
             }
         }
         atlas
+    }
+
+    /// Loads the default or custom resource pack atlas and optionally applies borderless clear glass.
+    pub fn load(resource_pack: Option<&Path>, clear_glass: bool) -> Self {
+        let mut atlas = match resource_pack {
+            Some(p) => Self::from_resource_pack(p),
+            None => Self::default_atlas(),
+        };
+        if clear_glass {
+            atlas.apply_clear_glass();
+        }
+        atlas
+    }
+
+    /// Replaces glass and stained glass atlas tiles with clean borderless translucent textures
+    /// plus minimal subtle corner shine ticks (outer connected borders are emitted by the mesher).
+    pub fn apply_clear_glass(&mut self) {
+        self.clear_glass = true;
+        // Pure white tile used by connected 1px border strips in the mesher
+        fill_atlas_tile(
+            &mut self.rgba,
+            CLEAR_GLASS_BORDER_TILE[0] as u32,
+            CLEAR_GLASS_BORDER_TILE[1] as u32,
+            [255, 255, 255, 255],
+        );
+
+        // Regular glass block + pane side ([1, 3]) and pane top rim ([4, 9])
+        paint_clear_glass_body_tile(&mut self.rgba, 1, 3, [215, 238, 248, 48], [248, 253, 255, 145]);
+        fill_atlas_tile(&mut self.rgba, 4, 9, [215, 238, 248, 120]);
+
+        // All 16 stained glass colors ([0..16, 19]) and stained glass pane top rims ([0..16, 17])
+        for col in 0..16u32 {
+            let [r, g, b, a] = sample_clean_stained_glass_color(&self.rgba, col, 19);
+            let body_a = a.clamp(44, 125);
+            let tick = mix_toward_white([r, g, b], 0.65, body_a.saturating_add(70).min(175));
+            paint_clear_glass_body_tile(&mut self.rgba, col, 19, [r, g, b, body_a], tick);
+            fill_atlas_tile(
+                &mut self.rgba,
+                col,
+                17,
+                [r, g, b, body_a.saturating_add(45).min(185)],
+            );
+        }
     }
 
     /// Computes exact per-face average colors for every registered `BlockStateId` directly
@@ -148,7 +197,17 @@ impl TextureAtlas {
                     }
                 }
 
-                tile_avgs[ty as usize][tx as usize] = if let Some(r) = r_op.checked_div(cnt_op) {
+                tile_avgs[ty as usize][tx as usize] = if cnt_tr > cnt_op * 2
+                    && let Some(r) = r_tr.checked_div(cnt_tr)
+                {
+                    let denom = cnt_tr.max(1);
+                    [
+                        r as u8,
+                        (g_tr / denom) as u8,
+                        (b_tr / denom) as u8,
+                        ((a_tr / denom) as u8).clamp(72, 210),
+                    ]
+                } else if let Some(r) = r_op.checked_div(cnt_op) {
                     [
                         r as u8,
                         (g_op / cnt_op.max(1)) as u8,
@@ -161,7 +220,7 @@ impl TextureAtlas {
                         r as u8,
                         (g_tr / denom) as u8,
                         (b_tr / denom) as u8,
-                        ((a_tr / denom) as u8).clamp(110, 210),
+                        ((a_tr / denom) as u8).clamp(72, 210),
                     ]
                 } else {
                     [128, 128, 128, 255]
@@ -195,8 +254,12 @@ impl TextureAtlas {
                     [base[0], base[1], base[2]]
                 };
 
+                let is_clear_regular_glass =
+                    self.clear_glass && meta.is_glass && !meta.is_translucent;
                 let alpha = if meta.is_liquid {
                     195
+                } else if is_clear_regular_glass {
+                    base[3].clamp(64, 140)
                 } else if meta.is_translucent {
                     base[3].clamp(115, 200)
                 } else {
@@ -208,7 +271,7 @@ impl TextureAtlas {
             entries.push(LodBlockVisual {
                 face_colors,
                 is_opaque: meta.is_full_opaque_cube,
-                is_translucent: meta.is_translucent,
+                is_translucent: meta.is_translucent || (self.clear_glass && meta.is_glass),
             });
         }
 
@@ -428,4 +491,108 @@ fn pack_texture_slots() -> &'static [(&'static str, [u8; 2])] {
         ("water_still", [13, 12]),
         ("lava_still", [13, 14]),
     ]
+}
+
+fn fill_atlas_tile(rgba: &mut RgbaImage, tx: u32, ty: u32, color: [u8; 4]) {
+    let x0 = tx * TILE_SIZE;
+    let y0 = ty * TILE_SIZE;
+    if x0 + TILE_SIZE > rgba.width() || y0 + TILE_SIZE > rgba.height() {
+        return;
+    }
+    let px = image::Rgba(color);
+    for py in y0..(y0 + TILE_SIZE) {
+        for pxx in x0..(x0 + TILE_SIZE) {
+            rgba.put_pixel(pxx, py, px);
+        }
+    }
+}
+
+fn mix_toward_white(rgb: [u8; 3], t: f32, alpha: u8) -> [u8; 4] {
+    let blend = |c: u8| -> u8 { ((c as f32) + (255.0 - c as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    [blend(rgb[0]), blend(rgb[1]), blend(rgb[2]), alpha]
+}
+
+fn paint_clear_glass_body_tile(
+    rgba: &mut RgbaImage,
+    tx: u32,
+    ty: u32,
+    body: [u8; 4],
+    tick: [u8; 4],
+) {
+    let x0 = tx * TILE_SIZE;
+    let y0 = ty * TILE_SIZE;
+    if x0 + TILE_SIZE > rgba.width() || y0 + TILE_SIZE > rgba.height() {
+        return;
+    }
+    for dy in 0..TILE_SIZE {
+        for dx in 0..TILE_SIZE {
+            let color = if matches!((dx, dy), (2, 3) | (3, 2) | (12, 13) | (13, 12)) {
+                tick
+            } else {
+                body
+            };
+            rgba.put_pixel(x0 + dx, y0 + dy, image::Rgba(color));
+        }
+    }
+}
+
+/// Samples the pure interior tint color of a stained glass tile, ignoring border pixels
+/// and bright diagonal reflection streaks.
+fn sample_clean_stained_glass_color(rgba: &RgbaImage, tx: u32, ty: u32) -> [u8; 4] {
+    let x0 = tx * TILE_SIZE;
+    let y0 = ty * TILE_SIZE;
+    if x0 + TILE_SIZE > rgba.width() || y0 + TILE_SIZE > rgba.height() {
+        return [215, 238, 248, 88];
+    }
+
+    let mut counts: Vec<([u8; 4], u32)> = Vec::new();
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut sum_a = 0u64;
+    let mut sum_n = 0u64;
+
+    for dy in 2..14 {
+        for dx in 2..14 {
+            let p = rgba.get_pixel(x0 + dx, y0 + dy).0;
+            if p[3] == 0 {
+                continue;
+            }
+            if let Some((_, cnt)) = counts.iter_mut().find(|(c, _)| *c == p) {
+                *cnt += 1;
+            } else {
+                counts.push((p, 1));
+            }
+            sum_r += p[0] as u64;
+            sum_g += p[1] as u64;
+            sum_b += p[2] as u64;
+            sum_a += p[3] as u64;
+            sum_n += 1;
+        }
+    }
+
+    let best = counts
+        .into_iter()
+        .max_by_key(|&(_, cnt)| cnt)
+        .filter(|&(_, cnt)| cnt >= 8)
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| {
+            if let Some(r) = sum_r.checked_div(sum_n) {
+                [
+                    r as u8,
+                    (sum_g / sum_n.max(1)) as u8,
+                    (sum_b / sum_n.max(1)) as u8,
+                    (sum_a / sum_n.max(1)) as u8,
+                ]
+            } else {
+                [215, 238, 248, 88]
+            }
+        });
+
+    let alpha = if (32..=170).contains(&best[3]) {
+        best[3]
+    } else {
+        96
+    };
+    [best[0], best[1], best[2], alpha]
 }

@@ -813,6 +813,7 @@ impl ChunkStreamer {
             let cmp_batch = compare_ctx.clone();
             let mesh_opts = MeshOptions {
                 fast_leaves: ctx.config.fast_leaves,
+                clear_glass: ctx.config.clear_glass,
                 rough_graphics: ctx.config.rough_graphics,
                 show_hidden_ores: ctx.config.show_hidden_ores,
                 hide_barriers: !ctx.config.show_barriers,

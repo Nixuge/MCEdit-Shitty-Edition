@@ -220,10 +220,10 @@ impl McEditApp {
             window.scale_factor()
         );
 
-        let atlas = match &self.editor.config.resource_pack_path {
-            Some(p) => TextureAtlas::from_resource_pack(p),
-            None => TextureAtlas::default_atlas(),
-        };
+        let atlas = TextureAtlas::load(
+            self.editor.config.resource_pack_path.as_deref(),
+            self.editor.config.clear_glass,
+        );
         self.editor.update_lod_colors_from_atlas(&atlas);
         let mut renderer = WorldRenderer::new(
             &device,
@@ -376,6 +376,12 @@ impl McEditApp {
                 self.editor.config.fast_leaves = !self.editor.config.fast_leaves;
                 self.editor.config.save();
                 self.editor.invalidate_all_meshes(&mut gpu.renderer);
+            }
+            MenuCommand::ToggleClearGlass => {
+                self.editor.config.clear_glass = !self.editor.config.clear_glass;
+                self.editor.config.save();
+                self.editor.pending_atlas_reload =
+                    Some(self.editor.config.resource_pack_path.clone());
             }
             MenuCommand::ToggleRoughGraphics => {
                 self.editor.config.rough_graphics = !self.editor.config.rough_graphics;
@@ -794,14 +800,11 @@ impl McEditApp {
 
         self.editor.camera.base_speed = self.editor.config.camera_speed;
 
-        // Reload resource pack atlas if requested
+        // Reload resource pack / clear-glass atlas if requested
         if let Some(pack_opt) = self.editor.pending_atlas_reload.take()
             && let Some(gpu) = &mut self.gpu
         {
-            let atlas = match pack_opt {
-                Some(p) => TextureAtlas::from_resource_pack(&p),
-                None => TextureAtlas::default_atlas(),
-            };
+            let atlas = TextureAtlas::load(pack_opt.as_deref(), self.editor.config.clear_glass);
             self.editor.update_lod_colors_from_atlas(&atlas);
             gpu.renderer.update_atlas(&gpu.device, &gpu.queue, &atlas);
             self.editor.invalidate_all_meshes(&mut gpu.renderer);
