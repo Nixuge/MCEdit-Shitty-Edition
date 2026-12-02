@@ -173,9 +173,9 @@ impl WorldLabelsCache {
                         &placement,
                         &sign.front_lines,
                         &sign.back_lines,
-                        [fc.r(), fc.g(), fc.b(), 255],
+                        [fc[0], fc[1], fc[2], 255],
                         sign.front_glowing,
-                        [bc.r(), bc.g(), bc.b(), 255],
+                        [bc[0], bc[1], bc[2], 255],
                         sign.back_glowing,
                         obfuscate_tick,
                     );

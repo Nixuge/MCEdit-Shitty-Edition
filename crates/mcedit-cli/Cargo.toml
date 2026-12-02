@@ -1,0 +1,27 @@
+[package]
+name = "mcedit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcedit-cli"
+path = "src/main.rs"
+
+[dependencies]
+ahash.workspace = true
+glam.workspace = true
+image.workspace = true
+mcedit-core = { path = "../mcedit-core" }
+mcedit-formats = { path = "../mcedit-formats" }
+mcedit-nbt = { path = "../mcedit-nbt" }
+mcedit-render = { path = "../mcedit-render" }
+parking_lot.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

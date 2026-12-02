@@ -67,6 +67,27 @@ impl CameraController {
         Vec3::new(yaw.cos(), 0.0, -yaw.sin()).normalize()
     }
 
+    /// Aims this camera from its current `pos` toward `target`.
+    pub fn look_at(&mut self, target: Vec3) {
+        let delta = target - self.pos;
+        let len = delta.length();
+        if len <= 1e-6 {
+            return;
+        }
+        let dir = delta / len;
+        self.pitch_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.9, 89.9);
+        let horiz_sq = dir.x * dir.x + dir.z * dir.z;
+        if horiz_sq > 1e-8 {
+            self.yaw_deg = (-dir.x).atan2(-dir.z).to_degrees().rem_euclid(360.0);
+        }
+    }
+
+    /// Places this camera at `pos` and aims it at `target`.
+    pub fn set_look_at(&mut self, pos: Vec3, target: Vec3) {
+        self.pos = pos;
+        self.look_at(target);
+    }
+
     pub fn apply_mouse_delta(&mut self, dx: f32, dy: f32, sensitivity: f32) {
         if self.mode == ViewMode::Perspective3D {
             self.yaw_deg = (self.yaw_deg - dx * sensitivity).rem_euclid(360.0);

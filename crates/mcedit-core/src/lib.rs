@@ -8,6 +8,7 @@ pub mod ops;
 pub mod profiler;
 pub mod rotation;
 pub mod section;
+pub mod text;
 pub mod undo;
 pub mod world;
 
@@ -42,6 +43,12 @@ pub use ops::{
 };
 pub use rotation::{TransformOp, transform_block_state, transform_volume};
 pub use section::ChunkSection;
+pub use text::{
+    SignClickCommand, SignDisplay, StyledSpan, TextStyle, extract_mc_styled_text,
+    extract_sign_display, is_sign_block_entity_id, java_color_code, java_named_or_hex_color,
+    mc_dye_rgb, nbt_compound_to_json, nbt_tag_to_json, parse_section_codes, spans_has_obfuscated,
+    spans_plain_text,
+};
 pub use undo::{EditTransaction, UndoAction, UndoEntry, UndoKind, UndoStack};
 pub use world::{DimensionId, PlayerData, SchematicVolume, World, WorldMetadata};
 

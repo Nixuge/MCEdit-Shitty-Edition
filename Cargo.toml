@@ -7,6 +7,7 @@ members = [
     "crates/mcedit-plugins",
     "crates/mcedit-render",
     "crates/mcedit-app",
+    "crates/mcedit-cli",
 ]
 
 [profile.profiling]
