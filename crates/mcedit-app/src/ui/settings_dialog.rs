@@ -1,11 +1,13 @@
 use crate::config::{
-    DEFAULT_ACCENT_COLOR, FileMenuEscapeBehavior, InvalidWorldBehavior, KeyAction, KeyCategory,
-    PanelBackgroundStyle,
+    DEFAULT_ACCENT_COLOR, ExternalOpenConfirm, FileMenuEscapeBehavior, InvalidWorldBehavior,
+    KeyAction, KeyCategory, PanelBackgroundStyle,
 };
 use crate::editor::EditorState;
+use crate::external_api::{register_os_url_handler, unregister_os_url_handler};
 use crate::keybinds::pretty_keybind;
+use crate::ui::setup_screen::{AssetDownloadTask, format_bytes_mb};
 use egui::{Color32, Context, FontId, RichText, Stroke, Ui, Vec2};
-use mcedit_render::WorldRenderer;
+use mcedit_render::{WorldRenderer, default_mc_assets_dir};
 
 /// Applies the user's configured accent color to egui's dark theme visuals (cached per color value).
 pub fn apply_accent_visuals(ctx: &Context, rgb: [u8; 3]) {
@@ -127,27 +129,33 @@ fn accent_checkbox(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SettingsTab {
+pub enum SettingsTab {
     #[default]
     Graphics,
+    Textures,
     Display,
     Behavior,
+    ExternalApi,
     Keybindings,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Graphics,
+        Self::Textures,
         Self::Display,
         Self::Behavior,
+        Self::ExternalApi,
         Self::Keybindings,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Graphics => "Graphics & Camera",
+            Self::Textures => "Textures",
             Self::Display => "Display & Overlays",
             Self::Behavior => "Behavior",
+            Self::ExternalApi => "External API",
             Self::Keybindings => "Keybindings",
         }
     }
@@ -159,11 +167,8 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
         return;
     }
 
-    let tab_id = egui::Id::unique("settings_active_tab");
     let search_id = egui::Id::unique("settings_keybind_search");
-    let mut active_tab = ctx
-        .data(|d| d.get_temp::<SettingsTab>(tab_id))
-        .unwrap_or_default();
+    let mut active_tab = editor.settings_tab;
     let mut search_query = ctx
         .data(|d| d.get_temp::<String>(search_id))
         .unwrap_or_default();
@@ -172,7 +177,7 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
     egui::Window::new("Settings & Keybindings")
         .open(&mut open)
         .resizable(true)
-        .default_size([680.0, 500.0])
+        .default_size([690.0, 520.0])
         .min_size([560.0, 380.0])
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
@@ -225,6 +230,11 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
                                 .id_salt("settings_graphics_scroll")
                                 .show(ui, |ui| draw_graphics_tab(ui, editor, renderer));
                         }
+                        SettingsTab::Textures => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_textures_scroll")
+                                .show(ui, |ui| draw_textures_tab(ui, editor));
+                        }
                         SettingsTab::Display => {
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_display_scroll")
@@ -234,6 +244,11 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_behavior_scroll")
                                 .show(ui, |ui| draw_behavior_tab(ui, editor));
+                        }
+                        SettingsTab::ExternalApi => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_external_api_scroll")
+                                .show(ui, |ui| draw_external_api_tab(ui, editor));
                         }
                         SettingsTab::Keybindings => {
                             draw_keybindings_tab(ui, editor, &mut search_query);
@@ -247,8 +262,8 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, renderer: &mut WorldRendere
         editor.rebinding_action = None;
     }
     editor.settings_open = open;
+    editor.settings_tab = active_tab;
     ctx.data_mut(|d| {
-        d.insert_temp(tab_id, active_tab);
         d.insert_temp(search_id, search_query);
     });
 }
@@ -375,6 +390,18 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
         accent_rgb,
     )
     .changed();
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+        changed |= ui
+            .add_enabled(
+                editor.config.show_entity_labels,
+                egui::Slider::new(&mut editor.config.entity_label_distance, 8.0..=256.0)
+                    .step_by(4.0)
+                    .suffix(" blocks")
+                    .text("Mob / Entity Tag Distance"),
+            )
+            .changed();
+    });
     changed |= accent_checkbox(
         ui,
         &mut editor.config.show_block_hud,
@@ -442,17 +469,6 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
         accent_rgb,
     )
     .changed();
-    if accent_checkbox(
-        ui,
-        &mut editor.config.clear_glass,
-        "Clear Glass",
-        accent_rgb,
-    )
-    .changed()
-    {
-        editor.pending_atlas_reload = Some(editor.config.resource_pack_path.clone());
-        changed = true;
-    }
     mesh_changed |= accent_checkbox(
         ui,
         &mut editor.config.rough_graphics,
@@ -539,6 +555,293 @@ fn draw_display_tab(ui: &mut Ui, editor: &mut EditorState, renderer: &mut WorldR
     }
 }
 
+fn draw_textures_tab(ui: &mut Ui, editor: &mut EditorState) {
+    let accent_rgb = editor.config.accent_color;
+    let assets_dir = default_mc_assets_dir();
+    let has_modern = editor.mc_assets.has_modern(&assets_dir);
+    let has_old = editor.mc_assets.has_old(&assets_dir);
+    let busy = editor.asset_task.is_some();
+
+    ui.heading("Minecraft Base Assets");
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Installed Textures:");
+        if let Some(ver) = &editor.mc_assets.modern_version
+            && has_modern
+        {
+            ui.label(
+                RichText::new(format!("Minecraft {ver}"))
+                    .strong()
+                    .color(Color32::from_rgb(110, 225, 145)),
+            );
+        } else {
+            ui.label(
+                RichText::new("Offline fallback colors (not downloaded)")
+                    .color(Color32::from_rgb(240, 185, 85)),
+            );
+        }
+        if let Some(latest) = &editor.latest_remote_version {
+            if editor.mc_assets.modern_version.as_deref() == Some(latest.as_str()) {
+                ui.label(
+                    RichText::new("(Up to date)")
+                        .size(11.5)
+                        .color(Color32::from_rgb(145, 170, 155)),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("(Update available: {latest})"))
+                        .size(11.5)
+                        .strong()
+                        .color(accent_bright(accent_rgb)),
+                );
+            }
+        }
+    });
+
+    if let Some(task) = &editor.asset_task {
+        ui.add_space(6.0);
+        let prog = task.progress_snapshot();
+        let bar_text = if prog.bytes_total > 1024 {
+            format!(
+                "{} — {} / {} ({:.0}%)",
+                prog.stage,
+                format_bytes_mb(prog.bytes_done),
+                format_bytes_mb(prog.bytes_total),
+                prog.fraction() * 100.0
+            )
+        } else {
+            prog.stage.clone()
+        };
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::ProgressBar::new(prog.fraction())
+                    .text(bar_text)
+                    .animate(true)
+                    .desired_width((ui.available_width() - 72.0).max(120.0)),
+            );
+            if ui.button("Cancel").clicked() {
+                task.cancel();
+            }
+        });
+        ui.ctx().request_repaint();
+    } else {
+        if let Some(err) = &editor.asset_error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Error: {err}"))
+                    .size(11.5)
+                    .color(Color32::from_rgb(245, 110, 110)),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let dl_label = if has_modern {
+                "Update / Re-download Latest"
+            } else {
+                "Download Latest Minecraft Textures"
+            };
+            if ui.button(dl_label).clicked() {
+                editor.asset_error = None;
+                editor.asset_task = Some(AssetDownloadTask::spawn_download_modern(
+                    (editor.config.use_old_textures || editor.config.auto_old_textures) && !has_old,
+                ));
+            }
+            if ui.button("Check for Updates").clicked() {
+                editor.asset_error = None;
+                editor.asset_task = Some(AssetDownloadTask::spawn_check_updates());
+            }
+            if (has_modern || has_old) && ui.button("Clear Cache").clicked() {
+                editor.clear_cached_mc_assets();
+            }
+            if ui.button("Setup Wizard...").clicked() {
+                editor.show_asset_setup = true;
+            }
+        });
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Old Textures (1.12.2)");
+    ui.add_space(6.0);
+
+    let mut auto_old = editor.config.auto_old_textures;
+    if ui
+        .add_enabled(!busy, |ui: &mut Ui| {
+            accent_checkbox(
+                ui,
+                &mut auto_old,
+                "Auto (use 1.12.2 textures for <=1.12 worlds, modern for >=1.13)",
+                accent_rgb,
+            )
+        })
+        .changed()
+    {
+        editor.set_auto_old_textures(auto_old);
+    }
+    if editor.config.auto_old_textures {
+        let active_str = if editor.world.is_none() {
+            "No world loaded (defaulting to modern textures)"
+        } else if editor.effective_use_old_textures() {
+            "Active for current world: Old Textures (<=1.12 world)"
+        } else {
+            "Active for current world: Modern Textures (>=1.13 world)"
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.label(
+                RichText::new(active_str)
+                    .size(11.5)
+                    .color(Color32::from_rgb(155, 168, 185)),
+            );
+        });
+    }
+
+    ui.add_space(2.0);
+    let mut use_old = if editor.config.auto_old_textures {
+        editor.effective_use_old_textures()
+    } else {
+        editor.config.use_old_textures
+    };
+    let old_label = if has_old {
+        "Use Old Textures (1.12.2 classic look)"
+    } else {
+        "Use Old Textures (1.12.2 classic look — downloads ~10 MB)"
+    };
+    if ui
+        .add_enabled(!busy && !editor.config.auto_old_textures, |ui: &mut Ui| {
+            accent_checkbox(ui, &mut use_old, old_label, accent_rgb)
+        })
+        .changed()
+    {
+        editor.set_use_old_textures(use_old);
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Texture / Resource Pack");
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Loaded Pack:");
+        if let Some(p) = &editor.config.resource_pack_path {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Custom Pack");
+            let col = if editor.config.resource_pack_enabled {
+                accent_bright(accent_rgb)
+            } else {
+                Color32::from_rgb(150, 156, 168)
+            };
+            ui.label(RichText::new(name).strong().color(col))
+                .on_hover_text(p.display().to_string());
+            if !editor.config.resource_pack_enabled {
+                ui.label(
+                    RichText::new("(Disabled)")
+                        .size(11.5)
+                        .color(Color32::from_rgb(185, 145, 100)),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new("None (Vanilla Minecraft textures)")
+                    .color(Color32::from_rgb(155, 162, 175)),
+            );
+        }
+    });
+
+    if editor.config.resource_pack_path.is_some() {
+        ui.add_space(4.0);
+        let toggle_key = pretty_keybind(editor.config.binding_for(KeyAction::ToggleResourcePack));
+        let mut pack_on = editor.config.resource_pack_enabled;
+        if accent_checkbox(
+            ui,
+            &mut pack_on,
+            &format!("Enable Texture Pack (Keybind: {toggle_key})"),
+            accent_rgb,
+        )
+        .changed()
+        {
+            editor.toggle_resource_pack_enabled();
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Load Pack (.zip)...").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Resource / Texture Pack", &["zip"])
+                .pick_file()
+        {
+            editor.load_resource_pack_from_drop(path);
+        }
+        if ui.button("Load Pack Folder...").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            editor.load_resource_pack_from_drop(dir);
+        }
+        if editor.config.resource_pack_path.is_some() && ui.button("Clear Pack").clicked() {
+            editor.config.resource_pack_path = None;
+            editor.config.resource_pack_enabled = true;
+            editor.config.save();
+            editor.request_atlas_reload();
+        }
+    });
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(30, 34, 44, 165))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(76, 86, 104)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(160.0));
+            ui.label(
+                RichText::new("Tip: Drag & drop a texture pack (.zip or folder) anywhere onto the window while this tab is open to load it.")
+                    .size(11.5)
+                    .color(Color32::from_rgb(175, 186, 204)),
+            );
+        });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Block Texture Styles");
+    ui.add_space(6.0);
+
+    let mut style_changed = false;
+    if accent_checkbox(
+        ui,
+        &mut editor.config.clear_glass,
+        "Clear Glass (translucent glass with connected outer borders)",
+        accent_rgb,
+    )
+    .changed()
+    {
+        style_changed = true;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Barrier Block Style:");
+        let mut glass_barrier = editor.config.barrier_glass_style;
+        ui.selectable_value(&mut glass_barrier, false, "Original (Red Icon)");
+        ui.selectable_value(&mut glass_barrier, true, "Glass-like (Translucent Red)");
+        if glass_barrier != editor.config.barrier_glass_style {
+            editor.config.barrier_glass_style = glass_barrier;
+            style_changed = true;
+        }
+    });
+
+    if style_changed {
+        editor.config.save();
+        editor.request_atlas_reload();
+    }
+}
+
 fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
     let accent_rgb = editor.config.accent_color;
     let mut changed = false;
@@ -554,6 +857,20 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
         "Preserves camera position, angle, and dimension when reloading or switching worlds while the app stays open (resets on app relaunch).",
     )
     .changed();
+    if accent_checkbox(
+        ui,
+        &mut editor.config.resolve_player_names,
+        "Resolve player names from UUID (Mojang API)",
+        accent_rgb,
+    )
+    .on_hover_text(
+        "Vanilla saves only store player UUIDs. When enabled, queries Mojang's public sessionserver API (and caches results locally) to display usernames in the Player Tool.",
+    )
+    .changed()
+    {
+        editor.sync_player_names_from_uuids();
+        changed = true;
+    }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("Behavior on Open Invalid World:");
@@ -596,6 +913,142 @@ fn draw_behavior_tab(ui: &mut Ui, editor: &mut EditorState) {
             }
             changed = true;
         }
+    });
+
+    if changed {
+        editor.config.save();
+    }
+}
+
+fn draw_external_api_tab(ui: &mut Ui, editor: &mut EditorState) {
+    let accent_rgb = editor.config.accent_color;
+    let mut changed = false;
+
+    ui.heading("External Open & URL API (mcedit://)");
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(
+            "Allows external apps, launchers, and scripts to open Minecraft worlds in MCEdit via mcedit:// URLs or single-instance CLI forwarding. Disabled by default for safety.",
+        )
+        .size(12.0)
+        .color(Color32::from_rgb(175, 184, 198)),
+    );
+    ui.add_space(8.0);
+
+    if accent_checkbox(
+        ui,
+        &mut editor.config.external_open_enabled,
+        "Enable External Open / URL API (mcedit://)",
+        accent_rgb,
+    )
+    .changed()
+    {
+        changed = true;
+    }
+
+    let enabled = editor.config.external_open_enabled;
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Confirmation Guardrail");
+    ui.add_space(6.0);
+
+    ui.add_enabled_ui(enabled, |ui| {
+        for mode in ExternalOpenConfirm::ALL {
+            if ui
+                .radio_value(&mut editor.config.external_open_confirm, mode, mode.label())
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Guardrails always active: only valid Minecraft worlds (containing level.dat) are accepted, paths are canonicalized before display, and unsaved edits always trigger a warning.",
+            )
+            .size(11.5)
+            .color(Color32::from_rgb(155, 166, 182)),
+        );
+    });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("OS URL Scheme Registration");
+    ui.add_space(6.0);
+
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Register mcedit:// Handler").clicked() {
+                match register_os_url_handler() {
+                    Ok(msg) => {
+                        editor.external_api_status = Some(msg.clone());
+                        editor.set_toast(msg);
+                    }
+                    Err(err) => {
+                        editor.external_api_status = Some(format!("Error: {err}"));
+                        editor.set_toast(format!("Registration failed: {err}"));
+                    }
+                }
+            }
+            if ui.button("Unregister Handler").clicked() {
+                match unregister_os_url_handler() {
+                    Ok(msg) => {
+                        editor.external_api_status = Some(msg.clone());
+                        editor.set_toast(msg);
+                    }
+                    Err(err) => {
+                        editor.external_api_status = Some(format!("Error: {err}"));
+                    }
+                }
+            }
+        });
+    });
+
+    if let Some(status) = &editor.external_api_status {
+        ui.add_space(4.0);
+        let col = if status.starts_with("Error:") {
+            Color32::from_rgb(245, 115, 115)
+        } else {
+            Color32::from_rgb(120, 225, 150)
+        };
+        ui.label(RichText::new(status).size(11.5).color(col));
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Quick URL Reference");
+    ui.add_space(4.0);
+
+    let example_url = "mcedit://open?path=/path/to/world&dim=overworld&pos=0,80,0";
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(24, 28, 36, 200))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(66, 76, 94)))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "mcedit://open?path=<url_encoded_world>[&dim=...&pos=x,y,z&yaw=deg&pitch=deg]\n\
+                     mcedit://compare?a=<world_a>&b=<world_b>[&offset=x,y,z&dim=...&pos=x,y,z]",
+                )
+                .font(FontId::monospace(10.5))
+                .color(Color32::from_rgb(210, 220, 236)),
+            );
+        });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.small_button("Copy Example URL").clicked() {
+            ui.ctx().copy_text(example_url.to_string());
+            editor.set_toast("Copied example mcedit:// URL");
+        }
+        ui.label(
+            RichText::new("See URL_API.txt for full documentation.")
+                .size(11.0)
+                .color(Color32::from_rgb(148, 156, 170)),
+        );
     });
 
     if changed {

@@ -85,6 +85,7 @@ pub enum BlockShape {
     CrossPlant,
     Fence,
     FenceGate,
+    Wall,
     Door,
     Trapdoor,
     Rail,
@@ -96,6 +97,10 @@ pub enum BlockShape {
     Vine,
     SignPost,
     WallSign,
+    StandingBanner,
+    WallBanner,
+    Head,
+    WallHead,
     Button,
     Lever,
     PressurePlate,
@@ -107,6 +112,11 @@ pub enum BlockShape {
     PistonBody,
     PistonHead,
     Chest,
+    Lantern,
+    Chain,
+    Rod,
+    Candle,
+    Campfire,
 }
 
 impl BlockShape {
@@ -122,8 +132,16 @@ impl BlockShape {
             "STAIRS" => BlockShape::Stairs,
             "TORCH" => BlockShape::Torch,
             "DECORATION_CROSS" | "CROPS" | "NETHER_WART" | "STEM" => BlockShape::CrossPlant,
-            "FENCE" => BlockShape::Fence,
+            "FENCE" => {
+                if name.ends_with("_wall") {
+                    BlockShape::Wall
+                } else {
+                    BlockShape::Fence
+                }
+            }
             "FENCE_GATE" => BlockShape::FenceGate,
+            "WALL" => BlockShape::Wall,
+            "END_ROD" => BlockShape::Rod,
             "DOOR" => BlockShape::Door,
             "TRAPDOOR" => BlockShape::Trapdoor,
             "SIMPLE_RAIL" => BlockShape::Rail,
@@ -156,6 +174,23 @@ impl BlockShape {
                     BlockShape::Redstone
                 } else if name == "minecraft:lava" || name == "minecraft:flowing_lava" {
                     BlockShape::Liquid
+                } else if name == "minecraft:end_rod" {
+                    BlockShape::Rod
+                } else if name == "minecraft:standing_banner"
+                    || (name.ends_with("_banner") && !name.ends_with("_wall_banner"))
+                {
+                    BlockShape::StandingBanner
+                } else if name == "minecraft:wall_banner" || name.ends_with("_wall_banner") {
+                    BlockShape::WallBanner
+                } else if name.ends_with("_wall_skull") || name.ends_with("_wall_head") {
+                    BlockShape::WallHead
+                } else if name == "minecraft:skull"
+                    || name.ends_with("_skull")
+                    || (name.ends_with("_head") && name != "minecraft:piston_head")
+                {
+                    BlockShape::Head
+                } else if name.ends_with("_wall") {
+                    BlockShape::Wall
                 } else if (name.ends_with("_slab") || name.ends_with("_slab2"))
                     && !name.contains("double")
                 {
@@ -262,6 +297,24 @@ struct JsonBlockDef {
     search: String,
 }
 
+/// Per-block visual metadata extracted dynamically from an official Minecraft `client.jar`
+/// (or cached asset archive) at runtime.
+#[derive(Debug, Clone)]
+pub struct DynamicBlockVisual {
+    /// Block name without namespace (e.g. `"iron_chain"`, `"grass_block"`).
+    pub name: String,
+    /// Optional localized display name from `assets/minecraft/lang/en_us.json`.
+    pub display_name: Option<String>,
+    /// Assigned 64x64 atlas tile coordinates per `Face::index()` (`[East, West, Up, Down, South, North]`).
+    pub face_tiles: [[u8; 2]; 6],
+    /// Average RGB color sampled from the resolved texture pixels.
+    pub map_color: [u8; 3],
+    /// True if the block texture has semi-transparent pixels (`force_translucent` or alpha in `16..240`).
+    pub is_translucent: bool,
+    /// True if the block texture has transparent alpha-cutout pixels.
+    pub is_alpha_cutout: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockRegistry {
     states: Vec<BlockState>,
@@ -269,6 +322,9 @@ pub struct BlockRegistry {
     by_state: AHashMap<BlockState, BlockStateId>,
     by_legacy: AHashMap<(u16, u8), BlockStateId>,
     default_by_name: AHashMap<String, BlockStateId>,
+    /// Original fallback `face_tiles` saved before any dynamic Mojang JAR overlay is applied,
+    /// allowing clean reset back to offline fallback tiles if the asset cache is cleared.
+    fallback_face_tiles: Option<Vec<[[u8; 2]; 6]>>,
 }
 
 impl Default for BlockRegistry {
@@ -285,6 +341,7 @@ impl BlockRegistry {
             by_state: AHashMap::new(),
             by_legacy: AHashMap::new(),
             default_by_name: AHashMap::new(),
+            fallback_face_tiles: None,
         };
         let air = BlockState::new("minecraft:air");
         let air_meta = BlockMeta {
@@ -359,7 +416,7 @@ impl BlockRegistry {
                 light_emission: def.brightness,
                 is_air,
                 is_barrier: def.name == "minecraft:barrier",
-                is_glass: def.block_type == "GLASS"
+                is_glass: (def.block_type == "GLASS" && def.name != "minecraft:barrier")
                     || def.name == "minecraft:glass_pane"
                     || def.name == "minecraft:stained_glass_pane",
                 is_liquid,
@@ -379,327 +436,12 @@ impl BlockRegistry {
             reg.by_legacy.entry((def.id, def.data)).or_insert(id);
         }
 
-        reg.register_post113_aliases_and_blocks();
+        crate::modern_blocks::register_modern_blocks(&mut reg);
         Ok(reg)
     }
 
-    /// Registers post-1.13 ("The Flattening" 1.13–1.21+) block names by inheriting visual
-    /// textures, shapes, tints, and map colors from their pre-1.13 `(id, data)` equivalents,
-    /// plus adding 1.13–1.21 blocks (`deepslate`, `tuff`, `calcite`, `copper_block`, `blackstone`, etc.).
-    fn register_post113_aliases_and_blocks(&mut self) {
-        let alias_from_legacy: &[(&str, u16, u8, &str)] = &[
-            ("minecraft:cave_air", 0, 0, "Cave Air"),
-            ("minecraft:void_air", 0, 0, "Void Air"),
-            ("minecraft:tinted_glass", 95, 15, "Tinted Glass"),
-            ("minecraft:grass_block", 2, 0, "Grass Block"),
-            ("minecraft:coarse_dirt", 3, 1, "Coarse Dirt"),
-            ("minecraft:podzol", 3, 2, "Podzol"),
-            ("minecraft:rooted_dirt", 3, 0, "Rooted Dirt"),
-            ("minecraft:granite", 1, 1, "Granite"),
-            ("minecraft:polished_granite", 1, 2, "Polished Granite"),
-            ("minecraft:diorite", 1, 3, "Diorite"),
-            ("minecraft:polished_diorite", 1, 4, "Polished Diorite"),
-            ("minecraft:andesite", 1, 5, "Andesite"),
-            ("minecraft:polished_andesite", 1, 6, "Polished Andesite"),
-            ("minecraft:oak_planks", 5, 0, "Oak Planks"),
-            ("minecraft:spruce_planks", 5, 1, "Spruce Planks"),
-            ("minecraft:birch_planks", 5, 2, "Birch Planks"),
-            ("minecraft:jungle_planks", 5, 3, "Jungle Planks"),
-            ("minecraft:acacia_planks", 5, 4, "Acacia Planks"),
-            ("minecraft:dark_oak_planks", 5, 5, "Dark Oak Planks"),
-            ("minecraft:mangrove_planks", 5, 4, "Mangrove Planks"),
-            ("minecraft:cherry_planks", 5, 2, "Cherry Planks"),
-            ("minecraft:bamboo_planks", 5, 2, "Bamboo Planks"),
-            ("minecraft:crimson_planks", 5, 4, "Crimson Planks"),
-            ("minecraft:warped_planks", 5, 1, "Warped Planks"),
-            ("minecraft:oak_log", 17, 0, "Oak Log"),
-            ("minecraft:spruce_log", 17, 1, "Spruce Log"),
-            ("minecraft:birch_log", 17, 2, "Birch Log"),
-            ("minecraft:jungle_log", 17, 3, "Jungle Log"),
-            ("minecraft:acacia_log", 162, 0, "Acacia Log"),
-            ("minecraft:dark_oak_log", 162, 1, "Dark Oak Log"),
-            ("minecraft:mangrove_log", 17, 1, "Mangrove Log"),
-            ("minecraft:cherry_log", 17, 1, "Cherry Log"),
-            ("minecraft:crimson_stem", 17, 3, "Crimson Stem"),
-            ("minecraft:warped_stem", 17, 1, "Warped Stem"),
-            ("minecraft:oak_wood", 17, 0, "Oak Wood"),
-            ("minecraft:spruce_wood", 17, 1, "Spruce Wood"),
-            ("minecraft:birch_wood", 17, 2, "Birch Wood"),
-            ("minecraft:jungle_wood", 17, 3, "Jungle Wood"),
-            ("minecraft:acacia_wood", 162, 0, "Acacia Wood"),
-            ("minecraft:dark_oak_wood", 162, 1, "Dark Oak Wood"),
-            ("minecraft:oak_leaves", 18, 0, "Oak Leaves"),
-            ("minecraft:spruce_leaves", 18, 1, "Spruce Leaves"),
-            ("minecraft:birch_leaves", 18, 2, "Birch Leaves"),
-            ("minecraft:jungle_leaves", 18, 3, "Jungle Leaves"),
-            ("minecraft:acacia_leaves", 161, 0, "Acacia Leaves"),
-            ("minecraft:dark_oak_leaves", 161, 1, "Dark Oak Leaves"),
-            ("minecraft:mangrove_leaves", 18, 0, "Mangrove Leaves"),
-            ("minecraft:azalea_leaves", 18, 0, "Azalea Leaves"),
-            ("minecraft:flowering_azalea_leaves", 18, 0, "Flowering Azalea Leaves"),
-            ("minecraft:short_grass", 31, 1, "Short Grass"),
-            ("minecraft:tall_grass", 31, 1, "Tall Grass"),
-            ("minecraft:fern", 31, 2, "Fern"),
-            ("minecraft:large_fern", 31, 2, "Large Fern"),
-            ("minecraft:dead_bush", 32, 0, "Dead Bush"),
-            ("minecraft:seagrass", 31, 1, "Seagrass"),
-            ("minecraft:tall_seagrass", 31, 1, "Tall Seagrass"),
-            ("minecraft:kelp", 31, 1, "Kelp"),
-            ("minecraft:kelp_plant", 31, 1, "Kelp Plant"),
-            ("minecraft:dandelion", 37, 0, "Dandelion"),
-            ("minecraft:poppy", 38, 0, "Poppy"),
-            ("minecraft:blue_orchid", 38, 1, "Blue Orchid"),
-            ("minecraft:allium", 38, 2, "Allium"),
-            ("minecraft:azure_bluet", 38, 3, "Azure Bluet"),
-            ("minecraft:red_tulip", 38, 4, "Red Tulip"),
-            ("minecraft:orange_tulip", 38, 5, "Orange Tulip"),
-            ("minecraft:white_tulip", 38, 6, "White Tulip"),
-            ("minecraft:pink_tulip", 38, 7, "Pink Tulip"),
-            ("minecraft:oxeye_daisy", 38, 8, "Oxeye Daisy"),
-            ("minecraft:lily_pad", 111, 0, "Lily Pad"),
-            ("minecraft:sugar_cane", 83, 0, "Sugar Cane"),
-            ("minecraft:cobweb", 30, 0, "Cobweb"),
-            ("minecraft:bricks", 45, 0, "Bricks"),
-            ("minecraft:stone_bricks", 98, 0, "Stone Bricks"),
-            ("minecraft:mossy_stone_bricks", 98, 1, "Mossy Stone Bricks"),
-            ("minecraft:cracked_stone_bricks", 98, 2, "Cracked Stone Bricks"),
-            ("minecraft:chiseled_stone_bricks", 98, 3, "Chiseled Stone Bricks"),
-            ("minecraft:smooth_stone", 43, 8, "Smooth Stone"),
-            ("minecraft:smooth_sandstone", 24, 2, "Smooth Sandstone"),
-            ("minecraft:chiseled_sandstone", 24, 1, "Chiseled Sandstone"),
-            ("minecraft:cut_sandstone", 24, 2, "Cut Sandstone"),
-            ("minecraft:terracotta", 172, 0, "Terracotta"),
-            ("minecraft:snow", 78, 0, "Snow"),
-            ("minecraft:snow_block", 80, 0, "Snow Block"),
-            ("minecraft:powder_snow", 80, 0, "Powder Snow"),
-            ("minecraft:crimson_roots", 31, 1, "Crimson Roots"),
-            ("minecraft:warped_roots", 31, 1, "Warped Roots"),
-            ("minecraft:pale_oak_log", 17, 2, "Pale Oak Log"),
-            ("minecraft:pale_oak_wood", 17, 2, "Pale Oak Wood"),
-            ("minecraft:pale_oak_leaves", 18, 2, "Pale Oak Leaves"),
-            ("minecraft:pale_oak_planks", 5, 2, "Pale Oak Planks"),
-            ("minecraft:stripped_oak_log", 17, 0, "Stripped Oak Log"),
-            ("minecraft:stripped_spruce_log", 17, 1, "Stripped Spruce Log"),
-            ("minecraft:stripped_birch_log", 17, 2, "Stripped Birch Log"),
-            ("minecraft:stripped_jungle_log", 17, 3, "Stripped Jungle Log"),
-            ("minecraft:stripped_acacia_log", 162, 0, "Stripped Acacia Log"),
-            ("minecraft:stripped_dark_oak_log", 162, 1, "Stripped Dark Oak Log"),
-            ("minecraft:andesite_slab", 44, 0, "Andesite Slab"),
-            ("minecraft:diorite_slab", 44, 7, "Diorite Slab"),
-            ("minecraft:granite_slab", 44, 4, "Granite Slab"),
-            ("minecraft:mossy_cobblestone_slab", 44, 3, "Mossy Cobblestone Slab"),
-            ("minecraft:mossy_cobblestone_stairs", 67, 0, "Mossy Cobblestone Stairs"),
-            ("minecraft:andesite_wall", 139, 0, "Andesite Wall"),
-            ("minecraft:diorite_wall", 139, 0, "Diorite Wall"),
-            ("minecraft:granite_wall", 139, 0, "Granite Wall"),
-            ("minecraft:mossy_cobblestone_wall", 139, 1, "Mossy Cobblestone Wall"),
-            ("minecraft:polished_deepslate_wall", 139, 0, "Polished Deepslate Wall"),
-            ("minecraft:spruce_fence", 188, 0, "Spruce Fence"),
-            ("minecraft:birch_fence", 189, 0, "Birch Fence"),
-            ("minecraft:jungle_fence", 190, 0, "Jungle Fence"),
-            ("minecraft:dark_oak_fence", 191, 0, "Dark Oak Fence"),
-            ("minecraft:acacia_fence", 192, 0, "Acacia Fence"),
-            ("minecraft:magma_block", 213, 0, "Magma Block"),
-            ("minecraft:nether_bricks", 112, 0, "Nether Bricks"),
-            ("minecraft:red_nether_bricks", 215, 0, "Red Nether Bricks"),
-            ("minecraft:end_stone_bricks", 206, 0, "End Stone Bricks"),
-            ("minecraft:nether_quartz_ore", 153, 0, "Nether Quartz Ore"),
-            ("minecraft:quartz_pillar", 155, 2, "Quartz Pillar"),
-            ("minecraft:chiseled_quartz_block", 155, 1, "Chiseled Quartz Block"),
-            ("minecraft:smooth_quartz", 155, 0, "Smooth Quartz"),
-            ("minecraft:prismarine_bricks", 168, 1, "Prismarine Bricks"),
-            ("minecraft:dark_prismarine", 168, 2, "Dark Prismarine"),
-            ("minecraft:wet_sponge", 19, 1, "Wet Sponge"),
-            ("minecraft:oak_slab", 126, 0, "Oak Slab"),
-            ("minecraft:spruce_slab", 126, 1, "Spruce Slab"),
-            ("minecraft:birch_slab", 126, 2, "Birch Slab"),
-            ("minecraft:jungle_slab", 126, 3, "Jungle Slab"),
-            ("minecraft:acacia_slab", 126, 4, "Acacia Slab"),
-            ("minecraft:dark_oak_slab", 126, 5, "Dark Oak Slab"),
-            ("minecraft:stone_slab", 44, 0, "Stone Slab"),
-            ("minecraft:smooth_stone_slab", 44, 0, "Smooth Stone Slab"),
-            ("minecraft:sandstone_slab", 44, 1, "Sandstone Slab"),
-            ("minecraft:cobblestone_slab", 44, 3, "Cobblestone Slab"),
-            ("minecraft:brick_slab", 44, 4, "Brick Slab"),
-            ("minecraft:stone_brick_slab", 44, 5, "Stone Brick Slab"),
-            ("minecraft:nether_brick_slab", 44, 6, "Nether Brick Slab"),
-            ("minecraft:quartz_slab", 44, 7, "Quartz Slab"),
-            ("minecraft:cobblestone_stairs", 67, 0, "Cobblestone Stairs"),
-            ("minecraft:stone_brick_stairs", 109, 0, "Stone Brick Stairs"),
-            ("minecraft:oak_fence", 85, 0, "Oak Fence"),
-            ("minecraft:oak_fence_gate", 107, 0, "Oak Fence Gate"),
-            ("minecraft:oak_door", 64, 0, "Oak Door"),
-            ("minecraft:oak_trapdoor", 96, 0, "Oak Trapdoor"),
-            ("minecraft:oak_sign", 63, 0, "Oak Sign"),
-            ("minecraft:oak_wall_sign", 68, 0, "Oak Wall Sign"),
-            ("minecraft:oak_pressure_plate", 72, 0, "Oak Pressure Plate"),
-            ("minecraft:stone_pressure_plate", 70, 0, "Stone Pressure Plate"),
-            ("minecraft:oak_button", 143, 0, "Oak Button"),
-            ("minecraft:wall_torch", 50, 1, "Wall Torch"),
-            ("minecraft:redstone_wall_torch", 76, 1, "Redstone Wall Torch"),
-            ("minecraft:bubble_column", 9, 0, "Bubble Column"),
-            // 1.14–1.21 blocks mapped to closest visual tile + custom map colors
-            ("minecraft:deepslate", 1, 5, "Deepslate"),
-            ("minecraft:cobbled_deepslate", 4, 0, "Cobbled Deepslate"),
-            ("minecraft:polished_deepslate", 1, 6, "Polished Deepslate"),
-            ("minecraft:deepslate_bricks", 98, 0, "Deepslate Bricks"),
-            ("minecraft:deepslate_tiles", 98, 2, "Deepslate Tiles"),
-            ("minecraft:reinforced_deepslate", 7, 0, "Reinforced Deepslate"),
-            ("minecraft:tuff", 1, 5, "Tuff"),
-            ("minecraft:calcite", 1, 3, "Calcite"),
-            ("minecraft:dripstone_block", 172, 0, "Dripstone Block"),
-            ("minecraft:pointed_dripstone", 172, 0, "Pointed Dripstone"),
-            ("minecraft:amethyst_block", 35, 10, "Block of Amethyst"),
-            ("minecraft:budding_amethyst", 35, 10, "Budding Amethyst"),
-            ("minecraft:copper_ore", 15, 0, "Copper Ore"),
-            ("minecraft:deepslate_coal_ore", 16, 0, "Deepslate Coal Ore"),
-            ("minecraft:deepslate_iron_ore", 15, 0, "Deepslate Iron Ore"),
-            ("minecraft:deepslate_copper_ore", 15, 0, "Deepslate Copper Ore"),
-            ("minecraft:deepslate_gold_ore", 14, 0, "Deepslate Gold Ore"),
-            ("minecraft:deepslate_redstone_ore", 73, 0, "Deepslate Redstone Ore"),
-            ("minecraft:deepslate_emerald_ore", 129, 0, "Deepslate Emerald Ore"),
-            ("minecraft:deepslate_lapis_ore", 21, 0, "Deepslate Lapis Ore"),
-            ("minecraft:deepslate_diamond_ore", 56, 0, "Deepslate Diamond Ore"),
-            ("minecraft:copper_block", 172, 1, "Block of Copper"),
-            ("minecraft:exposed_copper", 159, 1, "Exposed Copper"),
-            ("minecraft:weathered_copper", 159, 9, "Weathered Copper"),
-            ("minecraft:oxidized_copper", 168, 1, "Oxidized Copper"),
-            ("minecraft:raw_iron_block", 15, 0, "Block of Raw Iron"),
-            ("minecraft:raw_gold_block", 41, 0, "Block of Raw Gold"),
-            ("minecraft:raw_copper_block", 172, 1, "Block of Raw Copper"),
-            ("minecraft:blackstone", 49, 0, "Blackstone"),
-            ("minecraft:polished_blackstone", 49, 0, "Polished Blackstone"),
-            ("minecraft:polished_blackstone_bricks", 98, 0, "Polished Blackstone Bricks"),
-            ("minecraft:gilded_blackstone", 14, 0, "Gilded Blackstone"),
-            ("minecraft:basalt", 1, 5, "Basalt"),
-            ("minecraft:polished_basalt", 1, 6, "Polished Basalt"),
-            ("minecraft:smooth_basalt", 1, 5, "Smooth Basalt"),
-            ("minecraft:crying_obsidian", 49, 0, "Crying Obsidian"),
-            ("minecraft:ancient_debris", 87, 0, "Ancient Debris"),
-            ("minecraft:nether_gold_ore", 14, 0, "Nether Gold Ore"),
-            ("minecraft:soul_soil", 88, 0, "Soul Soil"),
-            ("minecraft:crimson_nylium", 87, 0, "Crimson Nylium"),
-            ("minecraft:warped_nylium", 168, 2, "Warped Nylium"),
-            ("minecraft:warped_wart_block", 168, 2, "Warped Wart Block"),
-            ("minecraft:shroomlight", 89, 0, "Shroomlight"),
-            ("minecraft:mud", 159, 7, "Mud"),
-            ("minecraft:packed_mud", 159, 12, "Packed Mud"),
-            ("minecraft:mud_bricks", 98, 0, "Mud Bricks"),
-            ("minecraft:moss_block", 2, 0, "Moss Block"),
-            ("minecraft:moss_carpet", 171, 5, "Moss Carpet"),
-            ("minecraft:cherry_leaves", 35, 6, "Cherry Leaves"),
-            ("minecraft:bamboo_block", 17, 2, "Block of Bamboo"),
-            ("minecraft:sculk", 159, 15, "Sculk"),
-            ("minecraft:lantern", 50, 0, "Lantern"),
-            ("minecraft:soul_lantern", 50, 0, "Soul Lantern"),
-            ("minecraft:campfire", 89, 0, "Campfire"),
-            ("minecraft:barrel", 5, 1, "Barrel"),
-            ("minecraft:dirt_path", 208, 0, "Dirt Path"),
-            ("minecraft:glow_lichen", 106, 0, "Glow Lichen"),
-            ("minecraft:leaf_litter", 32, 0, "Leaf Litter"),
-            ("minecraft:bush", 31, 1, "Bush"),
-            ("minecraft:firefly_bush", 31, 1, "Firefly Bush"),
-            ("minecraft:short_dry_grass", 32, 0, "Short Dry Grass"),
-            ("minecraft:tall_dry_grass", 32, 0, "Tall Dry Grass"),
-            ("minecraft:wildflowers", 37, 0, "Wildflowers"),
-            ("minecraft:cactus_flower", 38, 7, "Cactus Flower"),
-            ("minecraft:cornflower", 38, 1, "Cornflower"),
-            ("minecraft:lily_of_the_valley", 38, 6, "Lily of the Valley"),
-            ("minecraft:wither_rose", 38, 0, "Wither Rose"),
-            ("minecraft:amethyst_cluster", 35, 10, "Amethyst Cluster"),
-            ("minecraft:large_amethyst_bud", 35, 10, "Large Amethyst Bud"),
-            ("minecraft:medium_amethyst_bud", 35, 10, "Medium Amethyst Bud"),
-            ("minecraft:small_amethyst_bud", 35, 10, "Small Amethyst Bud"),
-            ("minecraft:spawner", 52, 0, "Monster Spawner"),
-            ("minecraft:trial_spawner", 52, 0, "Trial Spawner"),
-            ("minecraft:vault", 52, 0, "Vault"),
-            ("minecraft:beehive", 5, 0, "Beehive"),
-            ("minecraft:bee_nest", 5, 2, "Bee Nest"),
-            ("minecraft:tuff_bricks", 98, 0, "Tuff Bricks"),
-            ("minecraft:polished_tuff", 1, 6, "Polished Tuff"),
-            ("minecraft:chiseled_tuff", 98, 3, "Chiseled Tuff"),
-            ("minecraft:chiseled_tuff_bricks", 98, 3, "Chiseled Tuff Bricks"),
-            ("minecraft:cracked_deepslate_bricks", 98, 2, "Cracked Deepslate Bricks"),
-            ("minecraft:cracked_deepslate_tiles", 98, 2, "Cracked Deepslate Tiles"),
-            ("minecraft:chiseled_deepslate", 98, 3, "Chiseled Deepslate"),
-            ("minecraft:infested_deepslate", 1, 5, "Infested Deepslate"),
-        ];
-
-        for &(name, leg_id, leg_data, display) in alias_from_legacy {
-            if self.default_by_name.contains_key(name) {
-                continue;
-            }
-            if let Some(src_id) = self.find_by_legacy(leg_id, leg_data) {
-                let mut meta = self.get_meta(src_id).clone();
-                meta.display_name = display.to_string();
-                meta.visual_base_id = Some(src_id);
-                meta.search_text = format!("{} {}", display.to_lowercase(), name.to_lowercase());
-                if name == "minecraft:moss_block" {
-                    // Use grass top tile on all 6 faces with grass tint
-                    let top_tile = meta.face_tiles[2];
-                    meta.face_tiles = [top_tile; 6];
-                    meta.tint = TintKind::Grass;
-                } else if name == "minecraft:cherry_leaves" {
-                    meta.shape = BlockShape::Leaves;
-                    meta.is_alpha_cutout = true;
-                    meta.is_full_opaque_cube = false;
-                }
-                self.intern_with_meta(BlockState::new(name), meta);
-            }
-        }
-
-        // Register all 16 flattened dye colors for wool, stained_glass, stained_glass_pane,
-        // terracotta (stained_hardened_clay), concrete, concrete_powder, carpet, bed, shulker_box
-        let dye_colors: [(u8, &str, &str); 16] = [
-            (0, "white", "White"),
-            (1, "orange", "Orange"),
-            (2, "magenta", "Magenta"),
-            (3, "light_blue", "Light Blue"),
-            (4, "yellow", "Yellow"),
-            (5, "lime", "Lime"),
-            (6, "pink", "Pink"),
-            (7, "gray", "Gray"),
-            (8, "light_gray", "Light Gray"),
-            (9, "cyan", "Cyan"),
-            (10, "purple", "Purple"),
-            (11, "blue", "Blue"),
-            (12, "brown", "Brown"),
-            (13, "green", "Green"),
-            (14, "red", "Red"),
-            (15, "black", "Black"),
-        ];
-        let colored_families: &[(u16, &str, &str)] = &[
-            (35, "wool", "Wool"),
-            (95, "stained_glass", "Stained Glass"),
-            (160, "stained_glass_pane", "Stained Glass Pane"),
-            (159, "terracotta", "Terracotta"),
-            (251, "concrete", "Concrete"),
-            (252, "concrete_powder", "Concrete Powder"),
-            (171, "carpet", "Carpet"),
-            (26, "bed", "Bed"),
-        ];
-        for &(leg_id, suffix, family_display) in colored_families {
-            for (data, col_slug, col_display) in dye_colors {
-                let name = format!("minecraft:{col_slug}_{suffix}");
-                if self.default_by_name.contains_key(&name) {
-                    continue;
-                }
-                if let Some(src_id) = self
-                    .find_by_legacy(leg_id, data)
-                    .or_else(|| self.find_by_legacy(leg_id, 0))
-                {
-                    let mut meta = self.get_meta(src_id).clone();
-                    meta.display_name = format!("{col_display} {family_display}");
-                    meta.visual_base_id = Some(src_id);
-                    meta.search_text = format!(
-                        "{} {}",
-                        meta.display_name.to_lowercase(),
-                        name.to_lowercase()
-                    );
-                    self.intern_with_meta(BlockState::new(name), meta);
-                }
-            }
-        }
+    pub fn has_name(&self, name: &str) -> bool {
+        self.default_by_name.contains_key(name)
     }
 
     pub fn intern(&mut self, state: BlockState) -> BlockStateId {
@@ -820,65 +562,7 @@ impl BlockRegistry {
     }
 
     fn fallback_base_for_name(&self, name: &str) -> Option<BlockStateId> {
-        let slug = name.strip_prefix("minecraft:").unwrap_or(name);
-        if slug.ends_with("_leaves") {
-            return self.default_by_name.get("minecraft:oak_leaves").copied();
-        }
-        if slug.ends_with("_log") || slug.ends_with("_wood") || slug.ends_with("_stem") || slug.ends_with("_hyphae") {
-            return self.default_by_name.get("minecraft:oak_log").copied();
-        }
-        if slug.ends_with("_planks") {
-            return self.default_by_name.get("minecraft:oak_planks").copied();
-        }
-        if slug.ends_with("_slab") {
-            return self.default_by_name.get("minecraft:stone_slab").copied();
-        }
-        if slug.ends_with("_stairs") {
-            return self.default_by_name.get("minecraft:cobblestone_stairs").copied();
-        }
-        if slug.ends_with("_wall") || slug.ends_with("_fence") || slug.ends_with("_fence_gate") {
-            return self.default_by_name.get("minecraft:oak_fence").copied();
-        }
-        if slug.ends_with("_door") {
-            return self.default_by_name.get("minecraft:oak_door").copied();
-        }
-        if slug.ends_with("_trapdoor") {
-            return self.default_by_name.get("minecraft:oak_trapdoor").copied();
-        }
-        if slug.ends_with("_wall_sign") || slug.ends_with("_wall_hanging_sign") {
-            return self.default_by_name.get("minecraft:wall_sign").copied();
-        }
-        if slug.ends_with("_sign") {
-            return self.default_by_name.get("minecraft:standing_sign").copied();
-        }
-        if slug.ends_with("_roots") || slug.ends_with("_sprouts") || slug.ends_with("_bush") || slug.ends_with("_grass") {
-            return self.default_by_name.get("minecraft:short_grass").copied();
-        }
-        if slug.ends_with("_ore") {
-            return self.default_by_name.get("minecraft:iron_ore").copied();
-        }
-        if slug.contains("copper") {
-            if slug.contains("oxidized") {
-                return self.default_by_name.get("minecraft:oxidized_copper").copied();
-            }
-            if slug.contains("weathered") {
-                return self.default_by_name.get("minecraft:weathered_copper").copied();
-            }
-            if slug.contains("exposed") {
-                return self.default_by_name.get("minecraft:exposed_copper").copied();
-            }
-            return self.default_by_name.get("minecraft:copper_block").copied();
-        }
-        if slug.contains("tuff") {
-            return self.default_by_name.get("minecraft:tuff").copied();
-        }
-        if slug.contains("deepslate") {
-            return self.default_by_name.get("minecraft:deepslate").copied();
-        }
-        if slug.contains("blackstone") {
-            return self.default_by_name.get("minecraft:blackstone").copied();
-        }
-        None
+        crate::modern_blocks::fallback_modern_base(self, name)
     }
 
     pub fn find_by_legacy(&self, id: u16, data: u8) -> Option<BlockStateId> {
@@ -916,6 +600,417 @@ impl BlockRegistry {
             return candidate == target;
         }
         self.get_state(candidate).name == self.get_state(target).name
+    }
+
+    /// Applies dynamically extracted Mojang `client.jar` block visuals onto this registry:
+    /// 1. Updates `face_tiles` in-place for every existing state (both pre-1.13 legacy and modern
+    ///    1.13–26.x states, preserving all `BlockStateId`s so loaded chunks stay valid).
+    /// 2. Registers any newly discovered block from the downloaded jar (e.g. future MC 27.x+ blocks)
+    ///    with inferred `BlockShape`, opacity, tint, and official display name.
+    pub fn apply_dynamic_atlas(&mut self, visuals: &AHashMap<String, DynamicBlockVisual>) {
+        if visuals.is_empty() {
+            return;
+        }
+        if self.fallback_face_tiles.is_none() {
+            self.fallback_face_tiles = Some(self.metas.iter().map(|m| m.face_tiles).collect());
+        }
+
+        // 1. Update every already-registered state's face_tiles (preserving BlockStateId!).
+        for idx in 0..self.states.len() {
+            if self.metas[idx].is_air {
+                continue;
+            }
+            let legacy_data = self.metas[idx].legacy_id.map(|(_, d)| d);
+            let canonical = canonical_modern_block_name(&self.states[idx], legacy_data);
+            if let Some(vis) = visuals.get(&canonical) {
+                self.metas[idx].face_tiles = vis.face_tiles;
+                if self.metas[idx].map_color == [201, 119, 240, 255] {
+                    self.metas[idx].map_color =
+                        [vis.map_color[0], vis.map_color[1], vis.map_color[2], 255];
+                }
+            }
+        }
+
+        // 2. Register any brand-new block from the downloaded MC jar that isn't known yet.
+        let mut new_names: Vec<&String> = visuals
+            .keys()
+            .filter(|slug| {
+                let full = format!("minecraft:{slug}");
+                !self.default_by_name.contains_key(&full)
+            })
+            .collect();
+        new_names.sort();
+        for slug in new_names {
+            let vis = &visuals[slug];
+            let full = format!("minecraft:{slug}");
+            let meta = infer_dynamic_block_meta(slug, vis);
+            self.intern_with_meta(BlockState::new(full), meta);
+        }
+    }
+
+    /// Restores the original fallback `face_tiles` (used when clearing cached Mojang assets).
+    pub fn reset_to_fallback_tiles(&mut self) {
+        if let Some(saved) = self.fallback_face_tiles.take() {
+            for (i, tiles) in saved.into_iter().enumerate() {
+                if let Some(m) = self.metas.get_mut(i) {
+                    m.face_tiles = tiles;
+                }
+            }
+        }
+    }
+}
+
+fn pre113_dye_color_from_data(data: u8) -> &'static str {
+    match data & 0x0F {
+        0 => "white",
+        1 => "orange",
+        2 => "magenta",
+        3 => "light_blue",
+        4 => "yellow",
+        5 => "lime",
+        6 => "pink",
+        7 => "gray",
+        8 => "light_gray",
+        9 => "cyan",
+        10 => "purple",
+        11 => "blue",
+        12 => "brown",
+        13 => "green",
+        14 => "red",
+        _ => "black",
+    }
+}
+
+fn normalize_pre113_color(raw: &str) -> &str {
+    if raw == "silver" { "light_gray" } else { raw }
+}
+
+/// Maps any pre-1.13 legacy or modern `BlockState` to its canonical post-1.13 blockstate slug
+/// (without `minecraft:` prefix) so downloaded Mojang jar assets map accurately onto BOTH
+/// legacy 1.7–1.12 worlds and modern 1.13–26.x worlds.
+pub fn canonical_modern_block_name(state: &BlockState, legacy_data: Option<u8>) -> String {
+    let raw = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    let dye = || {
+        prop("color")
+            .map(normalize_pre113_color)
+            .unwrap_or_else(|| pre113_dye_color_from_data(legacy_data.unwrap_or(0)))
+    };
+
+    match raw {
+        "stone" => match prop("variant") {
+            Some("granite") => "granite".into(),
+            Some("smooth_granite") => "polished_granite".into(),
+            Some("diorite") => "diorite".into(),
+            Some("smooth_diorite") => "polished_diorite".into(),
+            Some("andesite") => "andesite".into(),
+            Some("smooth_andesite") => "polished_andesite".into(),
+            _ => "stone".into(),
+        },
+        "grass" => "grass_block".into(),
+        "dirt" => match prop("variant") {
+            Some("coarse_dirt") => "coarse_dirt".into(),
+            Some("podzol") => "podzol".into(),
+            _ => "dirt".into(),
+        },
+        "sand" => match prop("variant") {
+            Some("red_sand") => "red_sand".into(),
+            _ => "sand".into(),
+        },
+        "planks" => format!("{}_planks", prop("variant").unwrap_or("oak")),
+        "log" | "log2" => {
+            let v = prop("variant").unwrap_or(if raw == "log2" { "acacia" } else { "oak" });
+            if prop("axis") == Some("none") {
+                format!("{v}_wood")
+            } else {
+                format!("{v}_log")
+            }
+        }
+        "leaves" | "leaves2" => {
+            let v = prop("variant").unwrap_or(if raw == "leaves2" { "acacia" } else { "oak" });
+            format!("{v}_leaves")
+        }
+        "sapling" => format!("{}_sapling", prop("type").or_else(|| prop("variant")).unwrap_or("oak")),
+        "wool" => format!("{}_wool", dye()),
+        "stained_glass" => format!("{}_stained_glass", dye()),
+        "stained_glass_pane" => format!("{}_stained_glass_pane", dye()),
+        "stained_hardened_clay" => format!("{}_terracotta", dye()),
+        "hardened_clay" => "terracotta".into(),
+        "carpet" => format!("{}_carpet", dye()),
+        "concrete" => format!("{}_concrete", dye()),
+        "concrete_powder" => format!("{}_concrete_powder", dye()),
+        "bed" => "red_bed".into(),
+        "sandstone" => match prop("type") {
+            Some("chiseled_sandstone") => "chiseled_sandstone".into(),
+            Some("smooth_sandstone") => "cut_sandstone".into(),
+            _ => "sandstone".into(),
+        },
+        "red_sandstone" => match prop("type") {
+            Some("chiseled_red_sandstone") => "chiseled_red_sandstone".into(),
+            Some("smooth_red_sandstone") => "cut_red_sandstone".into(),
+            _ => "red_sandstone".into(),
+        },
+        "tallgrass" => match prop("type") {
+            Some("dead_bush") => "dead_bush".into(),
+            Some("fern") => "fern".into(),
+            _ => "short_grass".into(),
+        },
+        "deadbush" => "dead_bush".into(),
+        "yellow_flower" => "dandelion".into(),
+        "red_flower" => match prop("type") {
+            Some("blue_orchid") => "blue_orchid".into(),
+            Some("allium") => "allium".into(),
+            Some("houstonia") => "azure_bluet".into(),
+            Some("red_tulip") => "red_tulip".into(),
+            Some("orange_tulip") => "orange_tulip".into(),
+            Some("white_tulip") => "white_tulip".into(),
+            Some("pink_tulip") => "pink_tulip".into(),
+            Some("oxeye_daisy") => "oxeye_daisy".into(),
+            _ => "poppy".into(),
+        },
+        "double_plant" => match prop("variant") {
+            Some("syringa") => "lilac".into(),
+            Some("double_grass") => "tall_grass".into(),
+            Some("double_fern") => "large_fern".into(),
+            Some("double_rose") => "rose_bush".into(),
+            Some("paeonia") => "peony".into(),
+            _ => "sunflower".into(),
+        },
+        "stonebrick" => match prop("variant") {
+            Some("mossy_stonebrick") => "mossy_stone_bricks".into(),
+            Some("cracked_stonebrick") => "cracked_stone_bricks".into(),
+            Some("chiseled_stonebrick") => "chiseled_stone_bricks".into(),
+            _ => "stone_bricks".into(),
+        },
+        "prismarine" => match prop("variant") {
+            Some("prismarine_bricks") => "prismarine_bricks".into(),
+            Some("dark_prismarine") => "dark_prismarine".into(),
+            _ => "prismarine".into(),
+        },
+        "quartz_block" => match prop("variant") {
+            Some("chiseled") => "chiseled_quartz_block".into(),
+            Some("lines_y" | "lines_x" | "lines_z") => "quartz_pillar".into(),
+            _ => "quartz_block".into(),
+        },
+        "stone_slab" => match prop("variant") {
+            Some("sandstone") => "sandstone_slab".into(),
+            Some("wood_old") => "petrified_oak_slab".into(),
+            Some("cobblestone") => "cobblestone_slab".into(),
+            Some("brick") => "brick_slab".into(),
+            Some("stone_brick") => "stone_brick_slab".into(),
+            Some("nether_brick") => "nether_brick_slab".into(),
+            Some("quartz") => "quartz_slab".into(),
+            _ => "smooth_stone_slab".into(),
+        },
+        "double_stone_slab" => match prop("variant") {
+            Some("sandstone") => "sandstone".into(),
+            Some("wood_old") => "oak_planks".into(),
+            Some("cobblestone") => "cobblestone".into(),
+            Some("brick") => "bricks".into(),
+            Some("stone_brick") => "stone_bricks".into(),
+            Some("nether_brick") => "nether_bricks".into(),
+            Some("quartz") => "quartz_block".into(),
+            _ => "smooth_stone".into(),
+        },
+        "stone_slab2" => "red_sandstone_slab".into(),
+        "double_stone_slab2" => "red_sandstone".into(),
+        "wooden_slab" => format!("{}_slab", prop("variant").unwrap_or("oak")),
+        "double_wooden_slab" => format!("{}_planks", prop("variant").unwrap_or("oak")),
+        "purpur_double_slab" => "purpur_block".into(),
+        "sponge" => if prop("wet") == Some("true") { "wet_sponge".into() } else { "sponge".into() },
+        "cobblestone_wall" => if prop("variant") == Some("mossy_cobblestone") {
+            "mossy_cobblestone_wall".into()
+        } else {
+            "cobblestone_wall".into()
+        },
+        "monster_egg" => match prop("variant") {
+            Some("cobblestone") => "infested_cobblestone".into(),
+            Some("stone_brick") => "infested_stone_bricks".into(),
+            Some("mossy_brick") => "infested_mossy_stone_bricks".into(),
+            Some("cracked_brick") => "infested_cracked_stone_bricks".into(),
+            Some("chiseled_brick") => "infested_chiseled_stone_bricks".into(),
+            _ => "infested_stone".into(),
+        },
+        "anvil" => match prop("damage") {
+            Some("1") => "chipped_anvil".into(),
+            Some("2") => "damaged_anvil".into(),
+            _ => "anvil".into(),
+        },
+        "brick_block" => "bricks".into(),
+        "end_bricks" => "end_stone_bricks".into(),
+        "nether_brick" => "nether_bricks".into(),
+        "red_nether_brick" => "red_nether_bricks".into(),
+        "quartz_ore" => "nether_quartz_ore".into(),
+        "magma" => "magma_block".into(),
+        "melon_block" => "melon".into(),
+        "mob_spawner" => "spawner".into(),
+        "noteblock" => "note_block".into(),
+        "golden_rail" => "powered_rail".into(),
+        "grass_path" => "dirt_path".into(),
+        "reeds" => "sugar_cane".into(),
+        "waterlily" => "lily_pad".into(),
+        "web" => "cobweb".into(),
+        "slime" => "slime_block".into(),
+        "snow_layer" => "snow".into(),
+        "snow" => "snow_block".into(),
+        "flowing_water" => "water".into(),
+        "flowing_lava" => "lava".into(),
+        "portal" => "nether_portal".into(),
+        "fence" => "oak_fence".into(),
+        "fence_gate" => "oak_fence_gate".into(),
+        "trapdoor" => "oak_trapdoor".into(),
+        "wooden_door" => "oak_door".into(),
+        "wooden_button" => "oak_button".into(),
+        "wooden_pressure_plate" => "oak_pressure_plate".into(),
+        "standing_sign" => "oak_sign".into(),
+        "wall_sign" => "oak_wall_sign".into(),
+        "standing_banner" => "white_banner".into(),
+        "wall_banner" => "white_wall_banner".into(),
+        "skull" => "player_head".into(),
+        "lit_furnace" => "furnace".into(),
+        "lit_pumpkin" => "jack_o_lantern".into(),
+        "lit_redstone_lamp" => "redstone_lamp".into(),
+        "lit_redstone_ore" => "redstone_ore".into(),
+        "unlit_redstone_torch" => "redstone_torch".into(),
+        "unpowered_repeater" | "powered_repeater" => "repeater".into(),
+        "unpowered_comparator" | "powered_comparator" => "comparator".into(),
+        "daylight_detector_inverted" => "daylight_detector".into(),
+        "piston_extension" => "moving_piston".into(),
+        "chain" => "iron_chain".into(),
+        other => other.to_string(),
+    }
+}
+
+fn infer_dynamic_block_meta(slug: &str, vis: &DynamicBlockVisual) -> BlockMeta {
+    let shape = if slug == "air" || slug == "cave_air" || slug == "void_air" {
+        BlockShape::Air
+    } else if slug == "water" || slug == "lava" {
+        BlockShape::Liquid
+    } else if slug.ends_with("_leaves") {
+        BlockShape::Leaves
+    } else if slug == "glass" || slug.ends_with("_glass") {
+        BlockShape::Glass
+    } else if slug.ends_with("_glass_pane") || slug.ends_with("_bars") {
+        BlockShape::Pane
+    } else if slug.ends_with("_slab") {
+        BlockShape::Slab
+    } else if slug.ends_with("_stairs") {
+        BlockShape::Stairs
+    } else if slug.ends_with("_wall") {
+        BlockShape::Wall
+    } else if slug.ends_with("_fence") {
+        BlockShape::Fence
+    } else if slug.ends_with("_fence_gate") {
+        BlockShape::FenceGate
+    } else if slug.ends_with("_door") {
+        BlockShape::Door
+    } else if slug.ends_with("_trapdoor") {
+        BlockShape::Trapdoor
+    } else if slug.ends_with("_button") {
+        BlockShape::Button
+    } else if slug.ends_with("_pressure_plate") {
+        BlockShape::PressurePlate
+    } else if slug.ends_with("_wall_banner") {
+        BlockShape::WallBanner
+    } else if slug.ends_with("_banner") {
+        BlockShape::StandingBanner
+    } else if slug.ends_with("_wall_skull") || slug.ends_with("_wall_head") {
+        BlockShape::WallHead
+    } else if slug == "skull"
+        || slug.ends_with("_skull")
+        || (slug.ends_with("_head") && slug != "piston_head")
+    {
+        BlockShape::Head
+    } else if slug.ends_with("_wall_sign") || slug.ends_with("_wall_hanging_sign") {
+        BlockShape::WallSign
+    } else if slug.ends_with("_sign") {
+        BlockShape::SignPost
+    } else if slug.ends_with("_carpet") || slug == "moss_carpet" || slug == "pale_moss_carpet" {
+        BlockShape::Carpet
+    } else if slug.ends_with("_torch") {
+        BlockShape::Torch
+    } else if slug.ends_with("_lantern") {
+        BlockShape::Lantern
+    } else if slug.ends_with("_chain") || slug == "chain" {
+        BlockShape::Chain
+    } else if slug.ends_with("_rod") || slug == "lightning_rod" {
+        BlockShape::Rod
+    } else if slug.ends_with("_candle") {
+        BlockShape::Candle
+    } else if slug.ends_with("_campfire") || slug == "campfire" {
+        BlockShape::Campfire
+    } else if slug.ends_with("_bed") {
+        BlockShape::Bed
+    } else if slug.ends_with("_chest") {
+        BlockShape::Chest
+    } else if slug.ends_with("_rail") || slug == "rail" {
+        BlockShape::Rail
+    } else if slug.ends_with("_sapling")
+        || slug.ends_with("_flower")
+        || slug.ends_with("_bush")
+        || slug.ends_with("_grass")
+        || slug.ends_with("_fern")
+        || slug.ends_with("_roots")
+        || slug.ends_with("_sprouts")
+        || slug.ends_with("_fungus")
+        || slug.ends_with("_mushroom")
+        || slug.ends_with("_coral")
+        || slug.ends_with("_coral_fan")
+    {
+        BlockShape::CrossPlant
+    } else if slug.starts_with("potted_") || slug.ends_with("_cake") {
+        BlockShape::Cake
+    } else {
+        BlockShape::Cube
+    };
+
+    let is_air = shape == BlockShape::Air;
+    let is_liquid = shape == BlockShape::Liquid;
+    let is_glass = matches!(shape, BlockShape::Glass)
+        || slug.ends_with("_glass_pane")
+        || slug == "glass_pane";
+    let is_translucent = is_liquid || vis.is_translucent;
+    let is_alpha_cutout =
+        !is_air && !is_translucent && (shape != BlockShape::Cube || vis.is_alpha_cutout);
+    let is_full_opaque_cube =
+        shape == BlockShape::Cube && !is_translucent && !is_alpha_cutout;
+
+    let display_name = vis.display_name.clone().unwrap_or_else(|| {
+        slug.split('_')
+            .map(|w| {
+                let mut ch = w.chars();
+                match ch.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let search_text = format!("{} minecraft:{slug}", display_name.to_lowercase());
+
+    BlockMeta {
+        display_name,
+        opacity: if is_full_opaque_cube { 15 } else { 0 },
+        light_emission: if slug.contains("lantern") || slug.contains("torch") || slug.contains("glow") {
+            14
+        } else {
+            0
+        },
+        is_air,
+        is_barrier: slug == "barrier",
+        is_glass,
+        is_liquid,
+        is_translucent,
+        is_alpha_cutout,
+        is_full_opaque_cube,
+        shape,
+        map_color: [vis.map_color[0], vis.map_color[1], vis.map_color[2], 255],
+        face_tiles: vis.face_tiles,
+        tint: TintKind::None,
+        legacy_id: None,
+        visual_base_id: None,
+        search_text,
     }
 }
 

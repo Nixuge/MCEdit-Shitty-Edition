@@ -1,18 +1,30 @@
 use ahash::AHashMap;
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2 as EguiVec2};
-use mcedit_render::TextureAtlas;
+use mcedit_render::{TextureAtlas, default_mc_assets_dir};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct EntityIconCache {
     pack_path: Option<PathBuf>,
+    use_old_textures: bool,
+    atlas_generation: u64,
     textures: AHashMap<String, TextureHandle>,
 }
 
 impl EntityIconCache {
-    pub(super) fn sync_resource_pack(&mut self, pack_path: Option<&Path>) {
-        if self.pack_path.as_deref() != pack_path {
+    pub(super) fn sync_resource_pack(
+        &mut self,
+        pack_path: Option<&Path>,
+        use_old_textures: bool,
+        atlas_generation: u64,
+    ) {
+        if self.pack_path.as_deref() != pack_path
+            || self.use_old_textures != use_old_textures
+            || self.atlas_generation != atlas_generation
+        {
             self.pack_path = pack_path.map(Path::to_path_buf);
+            self.use_old_textures = use_old_textures;
+            self.atlas_generation = atlas_generation;
             self.textures.clear();
         }
     }
@@ -21,9 +33,13 @@ impl EntityIconCache {
         if let Some(h) = self.textures.get(slug) {
             return h.id();
         }
-        let color_img = if let Some(pp) = self.pack_path.as_deref()
-            && let Some(rgba) = TextureAtlas::load_entity_face_from_resource_pack(pp, slug)
-        {
+        let assets_dir = default_mc_assets_dir();
+        let color_img = if let Some(rgba) = TextureAtlas::load_entity_face(
+            self.pack_path.as_deref(),
+            &assets_dir,
+            self.use_old_textures,
+            slug,
+        ) {
             let size = [rgba.width() as usize, rgba.height() as usize];
             ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
         } else {

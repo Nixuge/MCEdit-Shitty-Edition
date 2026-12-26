@@ -1,22 +1,28 @@
-use crate::config::{AppConfig, FileMenuEscapeBehavior, KeyAction, PanelBackgroundStyle};
-use crate::editor::EditorState;
+use crate::LaunchTarget;
+use crate::config::{
+    AppConfig, ExternalOpenConfirm, FileMenuEscapeBehavior, KeyAction, PanelBackgroundStyle,
+};
+use crate::editor::{EditorState, PendingExternalOpen};
+use crate::external_api::{ExternalIpcServer, parse_external_request};
 use crate::keybinds::{
     action_matches, format_captured_keybind, is_action_held, is_modifier_key, keycode_to_name,
 };
+#[cfg(target_os = "macos")]
+use crate::macos_url::MacosUrlHandler;
 use crate::tools::{ToolId, brush, chunk, clone, fill, player, select, teleport};
 use crate::ui::create_world::CreateWorldDraft;
 use crate::ui::native_menu::{MenuCommand, MenuSyncState, NativeMenuBar};
+use crate::ui::settings_dialog::SettingsTab;
 use crate::ui::world_info::WorldInfoDraft;
 use crate::ui::world_labels::WorldLabelsCache;
 use crate::ui::{
-    block_picker, clipboard_panel, create_world, left_panel, modals, profiler_overlay,
-    settings_dialog, status_bar, toolbar, top_bar, waila_hud, welcome, world_info,
+    block_picker, clipboard_panel, create_world, left_panel, modals, player_properties,
+    profiler_overlay, settings_dialog, setup_screen, status_bar, toolbar, top_bar, waila_hud,
+    welcome, world_info,
 };
 use glam::Vec2;
 use mcedit_core::TransformOp;
-use mcedit_render::{
-    CameraInputs, OverlayMeshBuilder, TextureAtlas, ViewMode, WorldRenderer,
-};
+use mcedit_render::{CameraInputs, OverlayMeshBuilder, ViewMode, WorldRenderer};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,14 +30,13 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-#[cfg(target_os = "linux")]
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 #[derive(Debug)]
 pub(crate) enum UserEvent {
+    ExternalOpen(String),
     #[cfg(target_os = "macos")]
     Menu(muda::MenuEvent),
     #[cfg(target_os = "linux")]
@@ -75,31 +80,35 @@ pub struct McEditApp {
     frame_count: u64,
     applied_vsync: bool,
     initial_world: Option<PathBuf>,
+    pending_external_raw: Vec<String>,
     hovered_drop_file: Option<PathBuf>,
+    event_proxy: EventLoopProxy<UserEvent>,
+    ipc_server: Option<ExternalIpcServer>,
+    #[cfg(target_os = "macos")]
+    _macos_url_handler: Option<MacosUrlHandler>,
     #[cfg(target_os = "linux")]
     wayland_hovering: bool,
-    #[cfg(target_os = "linux")]
-    event_proxy: EventLoopProxy<UserEvent>,
     #[cfg(target_os = "linux")]
     wayland_dnd: Option<crate::wayland_dnd::WaylandDnd>,
 }
 
 impl McEditApp {
-    pub fn run(initial_world: Option<PathBuf>) -> Result<(), String> {
+    pub fn run(initial_launch: Option<LaunchTarget>) -> Result<(), String> {
         let event_loop = EventLoop::<UserEvent>::with_user_event()
             .build()
             .map_err(|e| e.to_string())?;
         event_loop.set_control_flow(ControlFlow::Poll);
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let proxy = event_loop.create_proxy();
         #[cfg(target_os = "macos")]
         {
-            let menu_proxy = proxy;
+            let menu_proxy = proxy.clone();
             muda::MenuEvent::set_event_handler(Some(move |event| {
                 let _ = menu_proxy.send_event(UserEvent::Menu(event));
             }));
         }
+        #[cfg(target_os = "macos")]
+        let macos_url_handler = MacosUrlHandler::install(proxy.clone());
 
         let config = AppConfig::load();
         let vsync = config.vsync;
@@ -108,6 +117,12 @@ impl McEditApp {
             mcedit_core::profiler::trace_start();
         }
         mcedit_core::profiler::milestones_reset();
+
+        let (initial_world, pending_external_raw) = match initial_launch {
+            Some(LaunchTarget::DirectPath(p)) => (Some(p), Vec::new()),
+            Some(LaunchTarget::ExternalUrl(u)) => (None, vec![u]),
+            None => (None, Vec::new()),
+        };
 
         let now = Instant::now();
 
@@ -131,14 +146,18 @@ impl McEditApp {
             frame_count: 0,
             applied_vsync: vsync,
             initial_world,
+            pending_external_raw,
             hovered_drop_file: None,
+            event_proxy: proxy,
+            ipc_server: None,
+            #[cfg(target_os = "macos")]
+            _macos_url_handler: macos_url_handler,
             #[cfg(target_os = "linux")]
             wayland_hovering: false,
             #[cfg(target_os = "linux")]
-            event_proxy: proxy,
-            #[cfg(target_os = "linux")]
             wayland_dnd: None,
         };
+        app.sync_external_ipc();
         let res = event_loop.run_app(&mut app).map_err(|e| e.to_string());
         if let Some(path) = trace_env {
             match mcedit_core::profiler::trace_stop_and_write(&path) {
@@ -220,11 +239,7 @@ impl McEditApp {
             window.scale_factor()
         );
 
-        let atlas = TextureAtlas::load(
-            self.editor.config.resource_pack_path.as_deref(),
-            self.editor.config.clear_glass,
-        );
-        self.editor.update_lod_colors_from_atlas(&atlas);
+        let atlas = self.editor.load_active_atlas();
         let mut renderer = WorldRenderer::new(
             &device,
             &queue,
@@ -274,6 +289,73 @@ impl McEditApp {
             egui_state,
             atlas_egui_tex,
         });
+
+        let queued = std::mem::take(&mut self.pending_external_raw);
+        for raw in queued {
+            self.handle_external_open_raw(raw);
+        }
+    }
+
+    fn sync_external_ipc(&mut self) {
+        if self.editor.config.external_open_enabled {
+            if self.ipc_server.is_none() {
+                let proxy = self.event_proxy.clone();
+                match ExternalIpcServer::start(move |raw| {
+                    let _ = proxy.send_event(UserEvent::ExternalOpen(raw));
+                }) {
+                    Ok(srv) => self.ipc_server = Some(srv),
+                    Err(e) => tracing::warn!("Failed to start external API IPC server: {e}"),
+                }
+            }
+        } else if self.ipc_server.is_some() {
+            self.ipc_server = None;
+        }
+    }
+
+    fn handle_external_open_raw(&mut self, raw: String) {
+        if self.gpu.is_none() {
+            self.pending_external_raw.push(raw);
+            return;
+        }
+        if let Some(win) = &self.window {
+            win.focus_window();
+            win.request_redraw();
+        }
+        if !self.editor.config.external_open_enabled {
+            self.editor.set_toast(
+                "Blocked external open request (enable in Settings > External API)",
+            );
+            return;
+        }
+        if self.editor.jobs.is_busy() {
+            self.editor
+                .set_toast("Ignored external open request while an operation is running.");
+            return;
+        }
+        let req = match parse_external_request(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                self.editor
+                    .set_toast(format!("Rejected external open request: {e}"));
+                return;
+            }
+        };
+        let has_unsaved = self
+            .editor
+            .world
+            .as_ref()
+            .is_some_and(|w| w.has_unsaved_changes());
+        if self.editor.config.external_open_confirm == ExternalOpenConfirm::AlwaysAsk
+            || has_unsaved
+        {
+            self.editor.pending_external_open = Some(PendingExternalOpen {
+                request: req,
+                remember_auto_open: false,
+            });
+        } else if let Some(gpu) = &mut self.gpu {
+            self.editor.execute_external_open(&req, &mut gpu.renderer);
+            self.sync_native_menu();
+        }
     }
 
     fn sync_native_menu(&mut self) {
@@ -301,7 +383,16 @@ impl McEditApp {
         }
     }
 
+    fn is_texture_pack_drop_active(&self) -> bool {
+        self.editor.settings_open && self.editor.settings_tab == SettingsTab::Textures
+    }
+
     fn handle_dropped_path(&mut self, path: PathBuf) {
+        if self.is_texture_pack_drop_active() {
+            self.editor.load_resource_pack_from_drop(path);
+            self.sync_native_menu();
+            return;
+        }
         if self.editor.jobs.is_busy() {
             self.editor
                 .set_toast("Wait for current operation to finish before opening a world.");
@@ -380,8 +471,12 @@ impl McEditApp {
             MenuCommand::ToggleClearGlass => {
                 self.editor.config.clear_glass = !self.editor.config.clear_glass;
                 self.editor.config.save();
-                self.editor.pending_atlas_reload =
-                    Some(self.editor.config.resource_pack_path.clone());
+                self.editor.request_atlas_reload();
+            }
+            MenuCommand::ToggleOldTextures => {
+                let next = !self.editor.effective_use_old_textures();
+                self.editor.config.auto_old_textures = false;
+                self.editor.set_use_old_textures(next);
             }
             MenuCommand::ToggleRoughGraphics => {
                 self.editor.config.rough_graphics = !self.editor.config.rough_graphics;
@@ -442,20 +537,22 @@ impl McEditApp {
                 self.editor.config.black_skybox = !self.editor.config.black_skybox;
                 self.editor.config.save();
             }
+            MenuCommand::ToggleResourcePack => {
+                self.editor.toggle_resource_pack_enabled();
+            }
             MenuCommand::LoadResourcePack => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Resource Pack", &["zip"])
                     .pick_file()
                 {
-                    self.editor.config.resource_pack_path = Some(path.clone());
-                    self.editor.config.save();
-                    self.editor.pending_atlas_reload = Some(Some(path));
+                    self.editor.load_resource_pack_from_drop(path);
                 }
             }
             MenuCommand::ResetDefaultTextures => {
                 self.editor.config.resource_pack_path = None;
+                self.editor.config.resource_pack_enabled = true;
                 self.editor.config.save();
-                self.editor.pending_atlas_reload = Some(None);
+                self.editor.request_atlas_reload();
             }
             MenuCommand::OpenSettings => {
                 self.editor.settings_open = true;
@@ -497,7 +594,7 @@ impl McEditApp {
             self.handle_menu_command(MenuCommand::Redo, event_loop);
             return true;
         }
-        const SHORTCUT_MENU_MAP: [(KeyAction, MenuCommand); 9] = [
+        const SHORTCUT_MENU_MAP: [(KeyAction, MenuCommand); 10] = [
             (KeyAction::Undo, MenuCommand::Undo),
             (KeyAction::Redo, MenuCommand::Redo),
             (KeyAction::Save, MenuCommand::SaveWorld),
@@ -507,6 +604,7 @@ impl McEditApp {
             (KeyAction::Deselect, MenuCommand::Deselect),
             (KeyAction::ToggleViewMode, MenuCommand::Toggle2DView),
             (KeyAction::ToggleBarriers, MenuCommand::ToggleBarriers),
+            (KeyAction::ToggleResourcePack, MenuCommand::ToggleResourcePack),
         ];
         for (action, menu_cmd) in SHORTCUT_MENU_MAP {
             if action_matches(&self.editor.config, action, code, mods) {
@@ -684,7 +782,9 @@ impl McEditApp {
                 false
             }
             KeyCode::Escape => {
-                if self.editor.invalid_world_prompt.is_some() {
+                if self.editor.pending_external_open.is_some() {
+                    self.editor.pending_external_open = None;
+                } else if self.editor.invalid_world_prompt.is_some() {
                     self.editor.invalid_world_prompt = None;
                 } else if self.editor.file_menu_open {
                     self.editor.file_menu_open = false;
@@ -799,13 +899,16 @@ impl McEditApp {
         }
 
         self.editor.camera.base_speed = self.editor.config.camera_speed;
+        self.sync_external_ipc();
+        self.editor.poll_asset_task();
+        self.editor.poll_uuid_resolver();
 
-        // Reload resource pack / clear-glass atlas if requested
-        if let Some(pack_opt) = self.editor.pending_atlas_reload.take()
+        // Reload resource pack / clear-glass / barrier style / Mojang assets atlas if requested
+        if self.editor.pending_atlas_reload
             && let Some(gpu) = &mut self.gpu
         {
-            let atlas = TextureAtlas::load(pack_opt.as_deref(), self.editor.config.clear_glass);
-            self.editor.update_lod_colors_from_atlas(&atlas);
+            self.editor.pending_atlas_reload = false;
+            let atlas = self.editor.load_active_atlas();
             gpu.renderer.update_atlas(&gpu.device, &gpu.queue, &atlas);
             self.editor.invalidate_all_meshes(&mut gpu.renderer);
             let atlas_img = egui::ColorImage::from_rgba_unmultiplied(
@@ -838,6 +941,7 @@ impl McEditApp {
         if self.editor.world.is_some()
             && !egui_wants_kb
             && !self.editor.jobs.is_busy()
+            && !self.editor.show_asset_setup
             && self.editor.rebinding_action.is_none()
         {
             let cfg = &self.editor.config;
@@ -993,6 +1097,7 @@ impl McEditApp {
 
             block_picker::draw(&ctx, &mut self.editor, atlas_tex_id);
             world_info::draw(&ctx, &mut self.editor, &mut gpu.renderer);
+            player_properties::draw(&ctx, &mut self.editor);
             create_world::draw(&ctx, &mut self.editor, &mut gpu.renderer);
             settings_dialog::draw(&ctx, &mut self.editor, &mut gpu.renderer);
             if let Some(cmd) = modals::draw_file_menu_modal(&ctx, &mut self.editor) {
@@ -1002,25 +1107,45 @@ impl McEditApp {
             modals::draw_job_modal(&ctx, &mut self.editor);
             modals::draw_quit_modal(&ctx, &mut self.editor);
             modals::draw_invalid_world_modal(&ctx, &mut self.editor, &mut gpu.renderer);
+            modals::draw_external_open_modal(&ctx, &mut self.editor, &mut gpu.renderer);
+            setup_screen::draw(&ctx, &mut self.editor);
             profiler_overlay::draw(&ctx, &mut self.editor, &gpu.renderer);
             #[cfg(target_os = "linux")]
             let wayland_hover = self.wayland_hovering;
             #[cfg(not(target_os = "linux"))]
             let wayland_hover = false;
             if self.hovered_drop_file.is_some() || wayland_hover {
+                let drop_to_textures = self.editor.settings_open
+                    && self.editor.settings_tab == SettingsTab::Textures;
+                let default_label = if drop_to_textures {
+                    "texture pack"
+                } else {
+                    "world"
+                };
                 let label = self
                     .hovered_drop_file
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
-                    .unwrap_or("world");
-                let drop_to_compare = self.editor.world.is_some()
+                    .unwrap_or(default_label);
+                let drop_to_compare = !drop_to_textures
+                    && self.editor.world.is_some()
                     && self.editor.active_tool == ToolId::Compare
                     && self.editor.should_show_left_panel();
-                let banner_text = if drop_to_compare {
+                let banner_text = if drop_to_textures {
+                    format!("Drop to load Texture Pack: {label}")
+                } else if drop_to_compare {
                     format!("Drop to compare (World B): {label}")
                 } else {
                     format!("Drop to open: {label}")
+                };
+                let [ar, ag, ab] = self.editor.config.accent_color;
+                let border_color = if drop_to_textures {
+                    egui::Color32::from_rgb(ar, ag, ab)
+                } else if drop_to_compare {
+                    egui::Color32::from_rgb(80, 185, 255)
+                } else {
+                    egui::Color32::from_rgb(90, 175, 255)
                 };
                 egui::Area::new(egui::Id::unique("file_drop_overlay"))
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1029,14 +1154,7 @@ impl McEditApp {
                     .show(&ctx, |ui| {
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 225))
-                            .stroke(egui::Stroke::new(
-                                2.0,
-                                if drop_to_compare {
-                                    egui::Color32::from_rgb(80, 185, 255)
-                                } else {
-                                    egui::Color32::from_rgb(90, 175, 255)
-                                },
-                            ))
+                            .stroke(egui::Stroke::new(2.0, border_color))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::symmetric(28, 18))
                             .show(ui, |ui| {
@@ -1203,6 +1321,9 @@ impl ApplicationHandler<UserEvent> for McEditApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let _ = event_loop;
         match event {
+            UserEvent::ExternalOpen(raw) => {
+                self.handle_external_open_raw(raw);
+            }
             #[cfg(target_os = "macos")]
             UserEvent::Menu(menu_ev) => {
                 if let Some(cmd) = MenuCommand::from_id(menu_ev.id.as_ref()) {

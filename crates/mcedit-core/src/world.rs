@@ -141,6 +141,94 @@ pub struct PlayerData {
 }
 
 impl PlayerData {
+    /// Extracts a canonical dashed lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+    /// from either 1.16+ `UUID` (`IntArray[4]`) or pre-1.16 `UUIDMost`/`UUIDLeast` (`i64`) NBT tags.
+    pub fn extract_nbt_uuid(nbt: &NbtCompound) -> Option<String> {
+        if let Some(arr) = nbt.get_int_array("UUID")
+            && arr.len() == 4
+        {
+            return Some(format_uuid_from_ints([arr[0], arr[1], arr[2], arr[3]]));
+        }
+        if let (Some(most), Some(least)) = (nbt.get_long("UUIDMost"), nbt.get_long("UUIDLeast")) {
+            return Some(format_uuid_from_longs(most, least));
+        }
+        None
+    }
+
+    /// Formats a 4-int Minecraft 1.16+ UUID array into a canonical dashed lowercase UUID string.
+    pub fn format_uuid_ints(arr: [i32; 4]) -> String {
+        format_uuid_from_ints(arr)
+    }
+
+    /// Returns true if `s` looks like a standard 36-char dashed UUID or 32-char hex UUID.
+    pub fn is_uuid_like(s: &str) -> bool {
+        let t = s.trim();
+        if t.len() == 36 {
+            let b = t.as_bytes();
+            b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && t.bytes()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        } else if t.len() == 32 {
+            t.bytes().all(|c| c.is_ascii_hexdigit())
+        } else {
+            false
+        }
+    }
+
+    /// Returns this player's canonical lowercase dashed UUID if available in NBT or ID.
+    pub fn uuid_string(&self) -> Option<String> {
+        if let Some(u) = Self::extract_nbt_uuid(&self.raw_nbt) {
+            return Some(u);
+        }
+        if Self::is_uuid_like(&self.id) {
+            let clean: String = self
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if clean.len() == 32 {
+                return Some(format!(
+                    "{}-{}-{}-{}-{}",
+                    &clean[0..8],
+                    &clean[8..12],
+                    &clean[12..16],
+                    &clean[16..20],
+                    &clean[20..32]
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns an embedded player username stored inside NBT by Bukkit/Spigot/Paper/mods, if any.
+    pub fn embedded_name(&self) -> Option<String> {
+        if let Some(bukkit) = self.raw_nbt.get_compound("bukkit")
+            && let Some(n) = bukkit.get_string("lastKnownName")
+            && !n.trim().is_empty()
+        {
+            return Some(n.trim().to_string());
+        }
+        if let Some(paper) = self.raw_nbt.get_compound("Paper")
+            && let Some(n) = paper.get_string("LastKnownName")
+            && !n.trim().is_empty()
+        {
+            return Some(n.trim().to_string());
+        }
+        for key in ["LastKnownName", "lastKnownName", "Name"] {
+            if let Some(n) = self.raw_nbt.get_string(key)
+                && !n.trim().is_empty()
+            {
+                return Some(n.trim().to_string());
+            }
+        }
+        None
+    }
+
     pub fn sync_to_nbt(&mut self) {
         if matches!(self.raw_nbt.get("Dimension"), Some(NbtTag::String(_))) {
             let dim_str = match self.dimension {
@@ -196,6 +284,25 @@ impl PlayerData {
             }
         }
     }
+}
+
+fn format_uuid_from_longs(most: i64, least: i64) -> String {
+    let hi = most as u64;
+    let lo = least as u64;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xFFFF) as u16,
+        (hi & 0xFFFF) as u16,
+        (lo >> 48) as u16,
+        lo & 0x0000_FFFF_FFFF_FFFF
+    )
+}
+
+fn format_uuid_from_ints(arr: [i32; 4]) -> String {
+    let most = ((arr[0] as u32 as u64) << 32) | (arr[1] as u32 as u64);
+    let least = ((arr[2] as u32 as u64) << 32) | (arr[3] as u32 as u64);
+    format_uuid_from_longs(most as i64, least as i64)
 }
 
 /// Bounded 3D volume used for Copy/Paste, Clone, Brush previews, and `.schematic` files.

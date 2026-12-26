@@ -1,8 +1,8 @@
 use crate::editor::EditorState;
+use crate::ui::waila_hud::{block_icon_face_and_tint, draw_block_icon};
 use egui::Context;
 use mcedit_core::{BlockState, BlockStateId, Face};
 use mcedit_plugins::ParamValue;
-use mcedit_render::TextureAtlas;
 
 #[derive(Debug, Clone)]
 pub enum BlockPickerTarget {
@@ -97,18 +97,19 @@ pub fn draw(ctx: &Context, editor: &mut EditorState, atlas_tex_id: egui::Texture
                         let is_sel = st == &modal.selected;
 
                         ui.horizontal(|ui| {
-                            let tile = meta.face_tiles[Face::Up.index()];
-                            let [u0, v0, u1, v1] = TextureAtlas::tile_uv(tile);
-                            let uv = egui::Rect::from_min_max(
-                                egui::pos2(u0, v0),
-                                egui::pos2(u1, v1),
-                            );
-                            let img = egui::Image::new(egui::load::SizedTexture::new(
+                            let (icon_face, tint) = block_icon_face_and_tint(meta);
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            draw_block_icon(
+                                ui.painter(),
+                                icon_rect,
                                 atlas_tex_id,
-                                egui::vec2(18.0, 18.0),
-                            ))
-                            .uv(uv);
-                            ui.add(img);
+                                meta.shape,
+                                &st.name,
+                                meta.face_tiles[icon_face.index()],
+                                meta.face_tiles[Face::Up.index()],
+                                tint,
+                            );
 
                             let leg_str = meta
                                 .legacy_id

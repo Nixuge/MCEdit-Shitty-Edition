@@ -104,28 +104,31 @@ fn default_max_dist() -> f32 {
 
 fn ensure_gpu<'a>(
     gpu: &'a mut Option<HeadlessRenderer>,
-    width: u32,
-    height: u32,
-    req_pack: Option<&Path>,
+    req: &ShotRequest,
     default_pack: Option<&Path>,
-    clear_glass: bool,
     ctx: &WorldContext,
 ) -> Result<&'a mut HeadlessRenderer, String> {
-    let want_pack = req_pack.or(default_pack);
+    let want_pack = req.resource_pack.as_deref().or(default_pack);
     if gpu.is_none() {
-        let reg = ctx.registry.read();
+        let mut reg = ctx.registry.write();
         *gpu = Some(HeadlessRenderer::new(
-            width,
-            height,
+            req.width,
+            req.height,
             want_pack,
-            clear_glass,
-            &reg,
+            req.clear_glass,
+            req.barrier_glass_style,
+            req.old_textures,
+            &mut reg,
         )?);
     } else {
-        let reg = ctx.registry.read();
-        gpu.as_mut()
-            .unwrap()
-            .sync_atlas(want_pack, clear_glass, &reg);
+        let mut reg = ctx.registry.write();
+        gpu.as_mut().unwrap().sync_atlas(
+            want_pack,
+            req.clear_glass,
+            req.barrier_glass_style,
+            req.old_textures,
+            &mut reg,
+        );
     }
     Ok(gpu.as_mut().unwrap())
 }
@@ -265,43 +268,19 @@ pub fn handle_session_line(
             Ok((serde_json::to_value(rep).map_err(|e| e.to_string())?, false))
         }
         SessionOp::Shot(req) => {
-            let g = ensure_gpu(
-                gpu,
-                req.width,
-                req.height,
-                req.resource_pack.as_deref(),
-                default_pack,
-                req.clear_glass,
-                ctx,
-            )?;
+            let g = ensure_gpu(gpu, &req, default_pack, ctx)?;
             let rep = execute_shot(ctx, g, &req)?;
             Ok((serde_json::to_value(rep).map_err(|e| e.to_string())?, false))
         }
         SessionOp::Map(mut req) => {
             req.mode = "2d".to_string();
-            let g = ensure_gpu(
-                gpu,
-                req.width,
-                req.height,
-                req.resource_pack.as_deref(),
-                default_pack,
-                req.clear_glass,
-                ctx,
-            )?;
+            let g = ensure_gpu(gpu, &req, default_pack, ctx)?;
             let rep = execute_shot(ctx, g, &req)?;
             Ok((serde_json::to_value(rep).map_err(|e| e.to_string())?, false))
         }
         SessionOp::Compare(req) => {
             let g = if req.shot.output.is_some() {
-                Some(ensure_gpu(
-                    gpu,
-                    req.shot.width,
-                    req.shot.height,
-                    req.shot.resource_pack.as_deref(),
-                    default_pack,
-                    req.shot.clear_glass,
-                    ctx,
-                )?)
+                Some(ensure_gpu(gpu, &req.shot, default_pack, ctx)?)
             } else {
                 None
             };

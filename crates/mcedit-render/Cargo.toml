@@ -7,8 +7,12 @@ license.workspace = true
 [dependencies]
 ahash.workspace = true
 bytemuck.workspace = true
+directories.workspace = true
 glam.workspace = true
 image.workspace = true
 mcedit-core = { path = "../mcedit-core" }
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
 wgpu.workspace = true
 zip.workspace = true

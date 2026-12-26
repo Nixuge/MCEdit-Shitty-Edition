@@ -316,8 +316,10 @@ pub fn lod_non_opaque_priority(meta: &BlockMeta) -> u8 {
         4
     } else if meta.shape == BlockShape::Leaves {
         3
-    } else if matches!(meta.shape, BlockShape::Slab | BlockShape::Stairs | BlockShape::Glass)
-        || meta.is_translucent
+    } else if matches!(
+        meta.shape,
+        BlockShape::Slab | BlockShape::Stairs | BlockShape::Wall | BlockShape::Glass
+    ) || meta.is_translucent
     {
         2
     } else {

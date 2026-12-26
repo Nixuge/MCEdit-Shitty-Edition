@@ -8,11 +8,14 @@ use mcedit_render::{TextureAtlas, should_tint_face};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockHudInfo {
     pub display_name: String,
+    pub block_name: String,
     pub block_id_line: String,
     pub properties_line: Option<String>,
     pub extra_line: Option<String>,
     pub mod_name: String,
+    pub shape: BlockShape,
     pub tile: [u8; 2],
+    pub aux_tile: [u8; 2],
     pub tint: [u8; 3],
     pub world_tag: Option<&'static str>,
 }
@@ -46,14 +49,19 @@ pub fn draw(ctx: &Context, editor: &EditorState, viewport_rect: Rect, atlas_tex_
                 .inner_margin(egui::Margin::symmetric(9, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        // Crisp 32x32 block texture icon from the terrain atlas
+                        // Crisp 32x32 shape-aware block icon from the terrain atlas
                         let icon_size = Vec2::splat(32.0);
                         let (icon_rect, _) = ui.allocate_exact_size(icon_size, egui::Sense::hover());
-                        let [u0, v0, u1, v1] = TextureAtlas::tile_uv(info.tile);
-                        let uv_rect = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
-                        let tint = Color32::from_rgb(info.tint[0], info.tint[1], info.tint[2]);
-                        ui.painter()
-                            .image(atlas_tex_id, icon_rect, uv_rect, tint);
+                        draw_block_icon(
+                            ui.painter(),
+                            icon_rect,
+                            atlas_tex_id,
+                            info.shape,
+                            &info.block_name,
+                            info.tile,
+                            info.aux_tile,
+                            info.tint,
+                        );
 
                         ui.add_space(4.0);
 
@@ -231,6 +239,27 @@ pub fn format_block_hud_info(
         prettify_identifier(namespace)
     };
 
+    let (icon_face, tint) = block_icon_face_and_tint(meta);
+    let tile = meta.face_tiles[icon_face.index()];
+    let aux_tile = meta.face_tiles[Face::Up.index()];
+
+    BlockHudInfo {
+        display_name,
+        block_name: state.name.clone(),
+        block_id_line,
+        properties_line,
+        extra_line,
+        mod_name,
+        shape: meta.shape,
+        tile,
+        aux_tile,
+        tint,
+        world_tag,
+    }
+}
+
+/// Picks the primary icon face and RGB tint for a block in WAILA and Block Picker.
+pub fn block_icon_face_and_tint(meta: &BlockMeta) -> (Face, [u8; 3]) {
     let icon_face = match meta.shape {
         BlockShape::Liquid
         | BlockShape::Rail
@@ -240,7 +269,6 @@ pub fn format_block_hud_info(
         | BlockShape::PressurePlate => Face::Up,
         _ => Face::North,
     };
-    let tile = meta.face_tiles[icon_face.index()];
     let tint = if should_tint_face(meta, icon_face) {
         let m = meta.tint.rgb_multiplier();
         [
@@ -251,16 +279,148 @@ pub fn format_block_hud_info(
     } else {
         [255, 255, 255]
     };
+    (icon_face, tint)
+}
 
-    BlockHudInfo {
-        display_name,
-        block_id_line,
-        properties_line,
-        extra_line,
-        mod_name,
-        tile,
-        tint,
-        world_tag,
+/// Draws a crisp shape-aware block icon directly from the active terrain atlas.
+/// Sprite-sheet and non-cube models (lanterns, chains, rods, candles, campfires, banners,
+/// heads, stairs, slabs, torches, fences, etc.) are composed from their exact Mojang sub-UVs
+/// instead of dumping raw unwrapped sprite sheets.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_block_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    atlas_tex_id: TextureId,
+    shape: BlockShape,
+    block_name: &str,
+    tile: [u8; 2],
+    aux_tile: [u8; 2],
+    tint_rgb: [u8; 3],
+) {
+    let tint = Color32::from_rgb(tint_rgb[0], tint_rgb[1], tint_rgb[2]);
+    let w = rect.width();
+    let h = rect.height();
+
+    // Helper: draw a sub-rectangle of `tile` (in 0..16 pixel coordinates) at logical 0..16 icon coords
+    let draw_part = |t: [u8; 2], src_px: [f32; 4], dst_px: [f32; 4], col: Color32| {
+        let eps = 0.04;
+        let su0 = if src_px[2] - src_px[0] > eps * 2.0 { src_px[0] + eps } else { src_px[0] };
+        let su1 = if src_px[2] - src_px[0] > eps * 2.0 { src_px[2] - eps } else { src_px[2] };
+        let sv0 = if src_px[3] - src_px[1] > eps * 2.0 { src_px[1] + eps } else { src_px[1] };
+        let sv1 = if src_px[3] - src_px[1] > eps * 2.0 { src_px[3] - eps } else { src_px[3] };
+        let [u0, v0, u1, v1] =
+            TextureAtlas::tile_sub_uv(t, [su0 / 16.0, sv0 / 16.0, su1 / 16.0, sv1 / 16.0]);
+        let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+        let dst = Rect::from_min_max(
+            Pos2::new(rect.min.x + (dst_px[0] / 16.0) * w, rect.min.y + (dst_px[1] / 16.0) * h),
+            Pos2::new(rect.min.x + (dst_px[2] / 16.0) * w, rect.min.y + (dst_px[3] / 16.0) * h),
+        );
+        painter.image(atlas_tex_id, dst, uv, col);
+    };
+
+    match shape {
+        BlockShape::Lantern => {
+            // Top chain loop + cap + glowing lantern body centered cleanly
+            draw_part(tile, [11.0, 1.0, 14.0, 5.0], [5.5, 0.0, 10.5, 4.5], tint);
+            draw_part(tile, [1.0, 0.0, 5.0, 2.0], [4.5, 4.0, 11.5, 7.0], tint);
+            draw_part(tile, [0.0, 2.0, 6.0, 9.0], [3.0, 7.0, 13.0, 16.0], tint);
+        }
+        BlockShape::Chain => {
+            draw_part(tile, [0.0, 0.0, 3.0, 16.0], [6.0, 0.0, 10.0, 16.0], tint);
+        }
+        BlockShape::Rod => {
+            if block_name.contains("lightning_rod") {
+                draw_part(tile, [0.0, 0.0, 4.0, 4.0], [5.0, 1.0, 11.0, 6.0], tint);
+                draw_part(tile, [0.0, 4.0, 2.0, 16.0], [6.5, 6.0, 9.5, 16.0], tint);
+            } else if block_name.contains("end_rod") {
+                draw_part(tile, [0.0, 0.0, 2.0, 15.0], [6.5, 0.5, 9.5, 13.5], tint);
+                draw_part(tile, [2.0, 6.0, 6.0, 7.0], [5.0, 13.5, 11.0, 15.5], tint);
+            } else {
+                draw_part(tile, [4.0, 0.0, 12.0, 16.0], [5.0, 0.0, 11.0, 16.0], tint);
+            }
+        }
+        BlockShape::Candle => {
+            if block_name.contains("sea_pickle") {
+                draw_part(tile, [4.0, 1.0, 8.0, 5.0], [5.5, 2.0, 10.5, 5.5], tint);
+                draw_part(tile, [0.0, 5.0, 4.0, 11.0], [4.0, 5.0, 12.0, 15.0], tint);
+            } else {
+                draw_part(tile, [0.0, 5.0, 1.0, 6.0], [7.2, 2.0, 8.8, 4.5], tint);
+                draw_part(tile, [0.0, 8.0, 2.0, 14.0], [5.5, 4.5, 10.5, 15.5], tint);
+            }
+        }
+        BlockShape::Campfire => {
+            draw_part(tile, [0.0, 0.0, 16.0, 4.0], [1.0, 10.5, 15.0, 15.0], tint);
+            draw_part(tile, [0.0, 0.0, 16.0, 4.0], [2.0, 6.5, 14.0, 10.5], tint);
+        }
+        BlockShape::StandingBanner | BlockShape::WallBanner => {
+            // Wooden pole + top crossbar + tall colored wool banner cloth
+            draw_part(aux_tile, [6.0, 0.0, 10.0, 16.0], [7.0, 1.0, 9.0, 16.0], Color32::WHITE);
+            draw_part(aux_tile, [0.0, 0.0, 16.0, 4.0], [3.0, 1.0, 13.0, 3.0], Color32::WHITE);
+            draw_part(tile, [0.0, 0.0, 16.0, 16.0], [3.5, 3.0, 12.5, 14.0], tint);
+        }
+        BlockShape::SignPost | BlockShape::WallSign => {
+            draw_part(tile, [6.0, 0.0, 10.0, 16.0], [7.0, 10.0, 9.0, 15.5], tint);
+            draw_part(tile, [0.0, 0.0, 16.0, 10.0], [1.0, 2.0, 15.0, 10.5], tint);
+        }
+        BlockShape::Head | BlockShape::WallHead => {
+            let head_dst = Rect::from_min_max(
+                Pos2::new(rect.min.x + w * 0.125, rect.min.y + h * 0.125),
+                Pos2::new(rect.max.x - w * 0.125, rect.max.y - h * 0.125),
+            );
+            let [u0, v0, u1, v1] = TextureAtlas::tile_uv(tile);
+            painter.image(
+                atlas_tex_id,
+                head_dst,
+                Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
+                tint,
+            );
+            painter.rect_stroke(
+                head_dst,
+                1.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        BlockShape::Torch => {
+            draw_part(tile, [7.0, 6.0, 9.0, 16.0], [6.0, 1.5, 10.0, 15.5], tint);
+        }
+        BlockShape::Lever => {
+            draw_part(tile, [7.0, 6.0, 9.0, 16.0], [6.0, 2.0, 10.0, 14.5], tint);
+        }
+        BlockShape::Slab => {
+            draw_part(tile, [0.0, 8.0, 16.0, 16.0], [0.0, 8.0, 16.0, 16.0], tint);
+        }
+        BlockShape::Stairs => {
+            draw_part(tile, [0.0, 8.0, 16.0, 16.0], [0.0, 8.0, 16.0, 16.0], tint);
+            draw_part(tile, [8.0, 0.0, 16.0, 8.0], [8.0, 0.0, 16.0, 8.0], tint);
+        }
+        BlockShape::Carpet | BlockShape::PressurePlate => {
+            draw_part(tile, [0.0, 12.0, 16.0, 16.0], [0.0, 12.0, 16.0, 16.0], tint);
+        }
+        BlockShape::SnowLayer => {
+            draw_part(tile, [0.0, 11.0, 16.0, 16.0], [0.0, 11.0, 16.0, 16.0], tint);
+        }
+        BlockShape::Fence | BlockShape::FenceGate => {
+            draw_part(tile, [0.0, 4.0, 16.0, 6.5], [1.0, 4.5, 15.0, 6.5], tint);
+            draw_part(tile, [0.0, 10.0, 16.0, 12.5], [1.0, 10.0, 15.0, 12.0], tint);
+            draw_part(tile, [6.0, 0.0, 10.0, 16.0], [2.0, 1.0, 5.5, 15.5], tint);
+            draw_part(tile, [6.0, 0.0, 10.0, 16.0], [10.5, 1.0, 14.0, 15.5], tint);
+        }
+        BlockShape::Wall => {
+            draw_part(tile, [0.0, 4.0, 16.0, 16.0], [0.5, 5.0, 15.5, 15.5], tint);
+            draw_part(tile, [4.0, 0.0, 12.0, 16.0], [4.5, 1.5, 11.5, 15.5], tint);
+        }
+        BlockShape::Button => {
+            draw_part(tile, [4.0, 6.0, 12.0, 10.0], [4.0, 10.0, 12.0, 14.0], tint);
+        }
+        BlockShape::Bed => {
+            draw_part(tile, [0.0, 7.0, 16.0, 16.0], [0.0, 7.0, 16.0, 16.0], tint);
+        }
+        _ => {
+            let [u0, v0, u1, v1] = TextureAtlas::tile_uv(tile);
+            let uv_rect = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+            painter.image(atlas_tex_id, rect, uv_rect, tint);
+        }
     }
 }
 

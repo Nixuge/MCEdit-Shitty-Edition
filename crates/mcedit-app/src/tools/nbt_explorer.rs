@@ -85,6 +85,11 @@ pub fn draw_panel(ui: &mut Ui, editor: &mut EditorState) {
     ui.horizontal(|ui| {
         ui.label("Search:");
         ui.text_edit_singleline(&mut editor.nbt.filter_text);
+        if !editor.nbt.filter_text.is_empty()
+            && ui.small_button("×").on_hover_text("Clear search").clicked()
+        {
+            editor.nbt.filter_text.clear();
+        }
     });
 
     if editor.nbt.dirty
@@ -187,6 +192,38 @@ fn apply_nbt_changes(editor: &mut EditorState) {
     }
 }
 
+/// Returns true if `tag` (or any recursive descendant) matches the lowercased `filter`.
+pub(crate) fn tag_matches_filter(key: &str, tag: &NbtTag, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if key.to_lowercase().contains(filter) {
+        return true;
+    }
+    list_item_matches_filter(tag, filter)
+}
+
+pub(crate) fn list_item_matches_filter(tag: &NbtTag, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    match tag {
+        NbtTag::Compound(sub) => sub.iter().any(|(k, v)| tag_matches_filter(k, v, filter)),
+        NbtTag::List(list) => list
+            .items()
+            .iter()
+            .any(|item| list_item_matches_filter(item, filter)),
+        NbtTag::String(s) => s.to_lowercase().contains(filter),
+        NbtTag::Byte(v) => v.to_string().contains(filter),
+        NbtTag::Short(v) => v.to_string().contains(filter),
+        NbtTag::Int(v) => v.to_string().contains(filter),
+        NbtTag::Long(v) => v.to_string().contains(filter),
+        NbtTag::Float(v) => v.to_string().contains(filter),
+        NbtTag::Double(v) => v.to_string().contains(filter),
+        NbtTag::ByteArray(_) | NbtTag::IntArray(_) | NbtTag::LongArray(_) => false,
+    }
+}
+
 fn draw_compound_children(
     ui: &mut Ui,
     comp: &mut NbtCompound,
@@ -199,37 +236,45 @@ fn draw_compound_children(
     let keys: Vec<String> = comp.keys().cloned().collect();
     let mut to_delete: Option<String> = None;
 
-    ui.horizontal(|ui| {
-        if ui.small_button("+ Add Child").clicked()
-            && !new_key.trim().is_empty()
-            && !comp.contains_key(new_key.trim())
-            && let Some(tag) = NbtTag::default_for_tag_id(new_tid)
-        {
-            comp.insert(new_key.trim(), tag);
-            mutated = true;
-        }
-        if let Some(clip) = clipboard
-            && ui.small_button("Paste Child").clicked()
-        {
-            let mut candidate = new_key.trim().to_string();
-            if candidate.is_empty() {
-                candidate = "Pasted".to_string();
+    if filter.is_empty() {
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Add Child").clicked()
+                && !new_key.trim().is_empty()
+                && !comp.contains_key(new_key.trim())
+                && let Some(tag) = NbtTag::default_for_tag_id(new_tid)
+            {
+                comp.insert(new_key.trim(), tag);
+                mutated = true;
             }
-            while comp.contains_key(&candidate) {
-                candidate.push('_');
+            if let Some(clip) = clipboard
+                && ui.small_button("Paste Child").clicked()
+            {
+                let mut candidate = new_key.trim().to_string();
+                if candidate.is_empty() {
+                    candidate = "Pasted".to_string();
+                }
+                while comp.contains_key(&candidate) {
+                    candidate.push('_');
+                }
+                comp.insert(candidate, clip.clone());
+                mutated = true;
             }
-            comp.insert(candidate, clip.clone());
-            mutated = true;
-        }
-    });
+        });
+    }
 
     for key in keys {
-        if !filter.is_empty() && !key.to_lowercase().contains(filter) {
-            // Still allow expanding compounds when filtering
-            if !matches!(comp.get(&key), Some(NbtTag::Compound(_) | NbtTag::List(_))) {
-                continue;
-            }
+        let Some(tag_ref) = comp.get(&key) else {
+            continue;
+        };
+        if !filter.is_empty() && !tag_matches_filter(&key, tag_ref, filter) {
+            continue;
         }
+        // If this container's own key matched, show all of its children; otherwise keep filtering recursively.
+        let child_filter = if !filter.is_empty() && key.to_lowercase().contains(filter) {
+            ""
+        } else {
+            filter
+        };
         let Some(tag) = comp.get_mut(&key) else {
             continue;
         };
@@ -238,36 +283,50 @@ fn draw_compound_children(
 
         match tag {
             NbtTag::Compound(sub) => {
-                egui::CollapsingHeader::new(format!("{} ({{ {} }})", key, sub.len()))
-                    .id_salt(("comp", &key))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Copy").clicked() {
-                                copy_this = true;
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                delete_this = true;
-                            }
-                        });
-                        mutated |=
-                            draw_compound_children(ui, sub, filter, new_key, new_tid, clipboard);
+                let mut header =
+                    egui::CollapsingHeader::new(format!("{} ({{ {} }})", key, sub.len()))
+                        .id_salt(("comp", &key));
+                if !filter.is_empty() {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy").clicked() {
+                            copy_this = true;
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete_this = true;
+                        }
                     });
+                    mutated |= draw_compound_children(
+                        ui,
+                        sub,
+                        child_filter,
+                        new_key,
+                        new_tid,
+                        clipboard,
+                    );
+                });
             }
             NbtTag::List(list) => {
-                egui::CollapsingHeader::new(format!("{} ([ {} ])", key, list.len()))
-                    .id_salt(("list", &key))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Copy").clicked() {
-                                copy_this = true;
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                delete_this = true;
-                            }
-                        });
-                        mutated |=
-                            draw_list_children(ui, list, filter, new_key, new_tid, clipboard);
+                let mut header =
+                    egui::CollapsingHeader::new(format!("{} ([ {} ])", key, list.len()))
+                        .id_salt(("list", &key));
+                if !filter.is_empty() {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy").clicked() {
+                            copy_this = true;
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete_this = true;
+                        }
                     });
+                    mutated |=
+                        draw_list_children(ui, list, child_filter, new_key, new_tid, clipboard);
+                });
             }
             _ => {
                 ui.horizontal(|ui| {
@@ -309,26 +368,36 @@ fn draw_list_children(
     let mut mutated = false;
     let mut remove_idx = None;
     for (idx, item) in list.items_mut().iter_mut().enumerate() {
+        if !filter.is_empty() && !list_item_matches_filter(item, filter) {
+            continue;
+        }
         match item {
             NbtTag::Compound(sub) => {
-                egui::CollapsingHeader::new(format!("[{idx}] ({{ {} }})", sub.len()))
-                    .id_salt(("lcomp", idx))
-                    .show(ui, |ui| {
-                        if ui.small_button("Remove Item").clicked() {
-                            remove_idx = Some(idx);
-                        }
-                        mutated |=
-                            draw_compound_children(ui, sub, filter, new_key, new_tid, clipboard);
-                    });
+                let mut header =
+                    egui::CollapsingHeader::new(format!("[{idx}] ({{ {} }})", sub.len()))
+                        .id_salt(("lcomp", idx));
+                if !filter.is_empty() {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| {
+                    if ui.small_button("Remove Item").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                    mutated |=
+                        draw_compound_children(ui, sub, filter, new_key, new_tid, clipboard);
+                });
             }
             NbtTag::List(sub_list) => {
-                egui::CollapsingHeader::new(format!("[{idx}] ([ {} ])", sub_list.len()))
-                    .id_salt(("llist", idx))
-                    .show(ui, |ui| {
-                        mutated |= draw_list_children(
-                            ui, sub_list, filter, new_key, new_tid, clipboard,
-                        );
-                    });
+                let mut header =
+                    egui::CollapsingHeader::new(format!("[{idx}] ([ {} ])", sub_list.len()))
+                        .id_salt(("llist", idx));
+                if !filter.is_empty() {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| {
+                    mutated |=
+                        draw_list_children(ui, sub_list, filter, new_key, new_tid, clipboard);
+                });
             }
             _ => {
                 ui.horizontal(|ui| {
@@ -370,5 +439,34 @@ fn edit_scalar_tag(ui: &mut Ui, tag: &mut NbtTag) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_filter_hides_unrelated_folders_and_keeps_matching_ancestors() {
+        let mut root = NbtCompound::new();
+        let mut unrelated = NbtCompound::new();
+        unrelated.insert("Seed", 12345i64);
+        root.insert("WorldGen", unrelated);
+
+        let mut abilities = NbtCompound::new();
+        abilities.insert("flySpeed", 0.05f32);
+        let mut player = NbtCompound::new();
+        player.insert("abilities", abilities);
+        root.insert("Player", player);
+
+        let mut inv_item = NbtCompound::new();
+        inv_item.insert("id", "minecraft:diamond_sword");
+        let inv = NbtList::from_items(vec![NbtTag::Compound(inv_item)]).unwrap();
+        root.insert("Inventory", inv);
+
+        assert!(!tag_matches_filter("WorldGen", root.get("WorldGen").unwrap(), "flyspeed"));
+        assert!(tag_matches_filter("Player", root.get("Player").unwrap(), "flyspeed"));
+        assert!(tag_matches_filter("Inventory", root.get("Inventory").unwrap(), "diamond"));
+        assert!(!tag_matches_filter("Inventory", root.get("Inventory").unwrap(), "emerald"));
     }
 }

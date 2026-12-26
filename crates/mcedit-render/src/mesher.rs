@@ -27,11 +27,11 @@ pub struct PackedCubeQuad {
     /// bits 28..32: dv - 1 (0..15 -> span 1..=16)
     pub w0: u32,
     /// bits 0..3:   face (0=East, 1=West, 2=Up, 3=Down, 4=South, 5=North)
-    /// bits 3..8:   atlas tile col (0..31)
-    /// bits 8..13:  atlas tile row (0..31)
-    /// bits 13..19: r >> 2 (6-bit red)
-    /// bits 19..25: g >> 2 (6-bit green)
-    /// bits 25..31: b >> 2 (6-bit blue)
+    /// bits 3..9:   atlas tile col (0..63)
+    /// bits 9..15:  atlas tile row (0..63)
+    /// bits 15..20: r >> 3 (5-bit red)
+    /// bits 20..26: g >> 2 (6-bit green)
+    /// bits 26..31: b >> 3 (5-bit blue)
     /// bit  31:     is_liquid (1 = liquid alpha 200/255 & Up face lowered by 0.125)
     pub w1: u32,
 }
@@ -56,15 +56,15 @@ impl PackedCubeQuad {
             | ((y_biased & 0xFFF) << 12)
             | (((du.saturating_sub(1)) & 0xF) << 24)
             | (((dv.saturating_sub(1)) & 0xF) << 28);
-        let r6 = ((color[0] as u32) >> 2) & 0x3F;
+        let r5 = ((color[0] as u32) >> 3) & 0x1F;
         let g6 = ((color[1] as u32) >> 2) & 0x3F;
-        let b6 = ((color[2] as u32) >> 2) & 0x3F;
+        let b5 = ((color[2] as u32) >> 3) & 0x1F;
         let w1 = ((face.index() as u32) & 0x7)
-            | (((tile[0] as u32) & 0x1F) << 3)
-            | (((tile[1] as u32) & 0x1F) << 8)
-            | (r6 << 13)
-            | (g6 << 19)
-            | (b6 << 25)
+            | (((tile[0] as u32) & 0x3F) << 3)
+            | (((tile[1] as u32) & 0x3F) << 9)
+            | (r5 << 15)
+            | (g6 << 20)
+            | (b5 << 26)
             | (if is_liquid { 1u32 << 31 } else { 0 });
         Self { w0, w1 }
     }
@@ -318,6 +318,7 @@ impl ChunkNeighborSnapshot {
 pub struct MeshOptions {
     pub fast_leaves: bool,
     pub clear_glass: bool,
+    pub barrier_glass_style: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub hide_barriers: bool,
@@ -550,8 +551,11 @@ pub(crate) fn mesh_section_into(
                     let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
+                    let barrier_as_glass = opts.barrier_glass_style && meta.is_barrier;
                     let is_trans = !opts.rough_graphics
-                        && (meta.is_translucent || (opts.clear_glass && meta.is_glass));
+                        && (meta.is_translucent
+                            || (opts.clear_glass && meta.is_glass)
+                            || barrier_as_glass);
 
                     let nx = lx as i32 + n.x;
                     let ny = ly as i32 + n.y;
@@ -613,7 +617,9 @@ pub(crate) fn mesh_section_into(
                         color,
                         bucket_kind,
                     };
-                    if opts.clear_glass && !opts.rough_graphics && meta.is_glass {
+                    if !opts.rough_graphics
+                        && ((opts.clear_glass && meta.is_glass) || barrier_as_glass)
+                    {
                         let (ua, va) = face_tangent_axes(face);
                         let wy = base_y + ly as i32;
                         emit_connected_glass_borders(
@@ -744,8 +750,10 @@ pub(crate) fn mesh_section_into(
                 {
                     continue;
                 }
-                let fence_mask = if matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
-                {
+                let fence_mask = if matches!(
+                    meta.shape,
+                    BlockShape::Fence | BlockShape::FenceGate | BlockShape::Wall
+                ) {
                     let mut mask = 0u8;
                     for (bit, &(dx, dz)) in FENCE_DIRS.iter().enumerate() {
                         let nb = snap.get_block(lx as i32 + dx, wy, lz as i32 + dz);
@@ -760,8 +768,20 @@ pub(crate) fn mesh_section_into(
                 let light = snap.get_light(lx as i32, wy, lz as i32);
                 let state = reg.get_state(id);
                 let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);
-                let bucket = non_cube_bucket(out, meta, opts);
-                emit_non_cube_shape(world_pos, light, state, meta, bucket, fence_mask);
+                if meta.shape == BlockShape::Lantern {
+                    emit_non_cube_shape(
+                        world_pos,
+                        light,
+                        state,
+                        meta,
+                        &mut out.opaque,
+                        Some(&mut out.alpha_cutout),
+                        fence_mask,
+                    );
+                } else {
+                    let bucket = non_cube_bucket(out, meta, opts);
+                    emit_non_cube_shape(world_pos, light, state, meta, bucket, None, fence_mask);
+                }
             }
         }
     }
@@ -843,7 +863,11 @@ pub(crate) const FENCE_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)
 
 #[inline]
 pub(crate) fn connects_to_fence(meta: &BlockMeta) -> bool {
-    meta.is_full_opaque_cube || matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
+    meta.is_full_opaque_cube
+        || matches!(
+            meta.shape,
+            BlockShape::Fence | BlockShape::FenceGate | BlockShape::Wall
+        )
 }
 
 #[inline]
@@ -853,8 +877,22 @@ pub(crate) fn non_cube_bucket<'a>(
     opts: MeshOptions,
 ) -> &'a mut MeshBucket {
     match meta.shape {
-        BlockShape::Slab | BlockShape::Stairs | BlockShape::Pane => out.bucket_for(meta, opts),
-        BlockShape::SnowLayer | BlockShape::WallSign | BlockShape::SignPost => &mut out.opaque,
+        BlockShape::Slab | BlockShape::Stairs | BlockShape::Wall | BlockShape::Pane => {
+            out.bucket_for(meta, opts)
+        }
+        BlockShape::SnowLayer
+        | BlockShape::WallSign
+        | BlockShape::SignPost
+        | BlockShape::StandingBanner
+        | BlockShape::WallBanner
+        | BlockShape::Head
+        | BlockShape::WallHead
+        | BlockShape::Lantern
+        | BlockShape::Rod
+        | BlockShape::Candle
+        | BlockShape::Torch
+        | BlockShape::Lever
+        | BlockShape::Campfire => &mut out.opaque,
         _ => &mut out.alpha_cutout,
     }
 }
@@ -865,6 +903,7 @@ pub(crate) fn emit_non_cube_shape(
     state: &BlockState,
     meta: &BlockMeta,
     bucket: &mut MeshBucket,
+    aux_cutout: Option<&mut MeshBucket>,
     fence_connect_mask: u8,
 ) {
     let bx = world_pos.x as f32;
@@ -1053,14 +1092,23 @@ pub(crate) fn emit_non_cube_shape(
             );
         }
         BlockShape::Torch => {
-            emit_box_all_faces(
-                light,
-                origin,
-                [0.4375, 0.0, 0.4375],
-                [0.5625, 0.625, 0.5625],
-                meta,
-                bucket,
-            );
+            let tile = meta.face_tiles[Face::North.index()];
+            let torch_uvs = [
+                [7.0, 6.0, 9.0, 16.0],  // East
+                [7.0, 6.0, 9.0, 16.0],  // West
+                [7.0, 6.0, 9.0, 8.0],   // Up
+                [7.0, 14.0, 9.0, 16.0], // Down
+                [7.0, 6.0, 9.0, 16.0],  // South
+                [7.0, 6.0, 9.0, 16.0],  // North
+            ];
+            let (tmin, tmax) = match state.properties.get("facing").map(String::as_str) {
+                Some("east") => ([0.0, 3.0 / 16.0, 7.0 / 16.0], [2.5 / 16.0, 13.0 / 16.0, 9.0 / 16.0]),
+                Some("west") => ([13.5 / 16.0, 3.0 / 16.0, 7.0 / 16.0], [1.0, 13.0 / 16.0, 9.0 / 16.0]),
+                Some("south") => ([7.0 / 16.0, 3.0 / 16.0, 0.0], [9.0 / 16.0, 13.0 / 16.0, 2.5 / 16.0]),
+                Some("north") => ([7.0 / 16.0, 3.0 / 16.0, 13.5 / 16.0], [9.0 / 16.0, 13.0 / 16.0, 1.0]),
+                _ => ([7.0 / 16.0, 0.0, 7.0 / 16.0], [9.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0]),
+            };
+            emit_box_px_uvs(light.max(14), origin, tmin, tmax, tile, torch_uvs, meta, bucket);
         }
         BlockShape::Fence | BlockShape::FenceGate => {
             emit_box_all_faces(
@@ -1213,12 +1261,172 @@ pub(crate) fn emit_non_cube_shape(
                 );
             }
         }
-        BlockShape::Button | BlockShape::Lever => {
+        BlockShape::StandingBanner => {
+            // Standing banner: wooden vertical pole + top crossbar (Face::Up = oak planks) +
+            // tall hanging colored cloth (Face::North = wool), rotated by `rotation` (0..15).
+            let rot_idx = state
+                .properties
+                .get("rotation")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .rem_euclid(16);
+            let angle = (rot_idx as f32) * std::f32::consts::FRAC_PI_8;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let eff_light = light.max(11);
+            let cloth_tile = meta.face_tiles[Face::North.index()];
+            let wood_tile = meta.face_tiles[Face::Up.index()];
+            // Wooden center post (2x22x2 px)
+            emit_box_solid_tile(
+                eff_light,
+                origin,
+                [7.0 / 16.0, 0.0, 7.0 / 16.0],
+                [9.0 / 16.0, 1.35, 9.0 / 16.0],
+                wood_tile,
+                meta,
+                bucket,
+            );
+            // Rotated top crossbar + hanging banner cloth
+            emit_rotated_banner_box(
+                origin,
+                [-7.0 / 16.0, 1.24, -1.0 / 16.0],
+                [7.0 / 16.0, 1.36, 1.0 / 16.0],
+                sin_a,
+                cos_a,
+                wood_tile,
+                eff_light,
+                meta,
+                bucket,
+            );
+            emit_rotated_banner_box(
+                origin,
+                [-7.0 / 16.0, 0.12, 0.75 / 16.0],
+                [7.0 / 16.0, 1.28, 1.9 / 16.0],
+                sin_a,
+                cos_a,
+                cloth_tile,
+                eff_light,
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::WallBanner => {
+            let facing = state
+                .properties
+                .get("facing")
+                .map(String::as_str)
+                .unwrap_or("north");
+            let eff_light = light.max(11);
+            let cloth_tile = meta.face_tiles[Face::North.index()];
+            let wood_tile = meta.face_tiles[Face::Up.index()];
+            let (bar_min, bar_max, cloth_min, cloth_max) = match facing {
+                // Attached to South wall (+Z), facing North (-Z)
+                "north" => (
+                    [1.0 / 16.0, 12.5 / 16.0, 14.0 / 16.0],
+                    [15.0 / 16.0, 14.5 / 16.0, 1.0],
+                    [1.0 / 16.0, -4.0 / 16.0, 13.8 / 16.0],
+                    [15.0 / 16.0, 13.0 / 16.0, 15.0 / 16.0],
+                ),
+                // Attached to North wall (-Z), facing South (+Z)
+                "south" => (
+                    [1.0 / 16.0, 12.5 / 16.0, 0.0],
+                    [15.0 / 16.0, 14.5 / 16.0, 2.0 / 16.0],
+                    [1.0 / 16.0, -4.0 / 16.0, 1.0 / 16.0],
+                    [15.0 / 16.0, 13.0 / 16.0, 2.2 / 16.0],
+                ),
+                // Attached to West wall (-X), facing East (+X)
+                "east" => (
+                    [0.0, 12.5 / 16.0, 1.0 / 16.0],
+                    [2.0 / 16.0, 14.5 / 16.0, 15.0 / 16.0],
+                    [1.0 / 16.0, -4.0 / 16.0, 1.0 / 16.0],
+                    [2.2 / 16.0, 13.0 / 16.0, 15.0 / 16.0],
+                ),
+                // Attached to East wall (+X), facing West (-X)
+                _ => (
+                    [14.0 / 16.0, 12.5 / 16.0, 1.0 / 16.0],
+                    [1.0, 14.5 / 16.0, 15.0 / 16.0],
+                    [13.8 / 16.0, -4.0 / 16.0, 1.0 / 16.0],
+                    [15.0 / 16.0, 13.0 / 16.0, 15.0 / 16.0],
+                ),
+            };
+            emit_box_solid_tile(eff_light, origin, bar_min, bar_max, wood_tile, meta, bucket);
+            emit_box_solid_tile(eff_light, origin, cloth_min, cloth_max, cloth_tile, meta, bucket);
+        }
+        BlockShape::Head => {
+            // Standing 8x8x8 player/mob head rotated by `rotation` (0..15, 0 = South/+Z)
+            let rot_idx = state
+                .properties
+                .get("rotation")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .rem_euclid(16);
+            let angle = -(rot_idx as f32) * std::f32::consts::FRAC_PI_8;
+            let (sin_a, cos_a) = angle.sin_cos();
+            emit_rotated_head_box(
+                origin,
+                [0.5, 0.25, 0.5],
+                [0.25, 0.25, 0.25],
+                sin_a,
+                cos_a,
+                meta.face_tiles,
+                light.max(11),
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::WallHead => {
+            // Wall-mounted 8x8x8 player/mob head flush against wall, facing outward
+            let facing = state
+                .properties
+                .get("facing")
+                .map(String::as_str)
+                .unwrap_or("north");
+            let (center, rot_idx) = match facing {
+                "south" => ([0.5, 0.5, 0.25], 0),
+                "west" => ([0.75, 0.5, 0.5], 4),
+                "north" => ([0.5, 0.5, 0.75], 8),
+                _ => ([0.25, 0.5, 0.5], 12), // east
+            };
+            let angle = -(rot_idx as f32) * std::f32::consts::FRAC_PI_8;
+            let (sin_a, cos_a) = angle.sin_cos();
+            emit_rotated_head_box(
+                origin,
+                center,
+                [0.25, 0.25, 0.25],
+                sin_a,
+                cos_a,
+                meta.face_tiles,
+                light.max(11),
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Button => {
             emit_box_all_faces(
                 light,
                 origin,
-                [0.35, 0.0, 0.35],
-                [0.65, 0.6, 0.65],
+                [5.0 / 16.0, 0.0, 6.0 / 16.0],
+                [11.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+                meta,
+                bucket,
+            );
+        }
+        BlockShape::Lever => {
+            let tile = meta.face_tiles[Face::North.index()];
+            let stick_uvs = [
+                [7.0, 6.0, 9.0, 16.0],
+                [7.0, 6.0, 9.0, 16.0],
+                [7.0, 6.0, 9.0, 8.0],
+                [7.0, 14.0, 9.0, 16.0],
+                [7.0, 6.0, 9.0, 16.0],
+                [7.0, 6.0, 9.0, 16.0],
+            ];
+            emit_box_px_uvs(
+                light,
+                origin,
+                [7.0 / 16.0, 0.0, 7.0 / 16.0],
+                [9.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0],
+                tile,
+                stick_uvs,
                 meta,
                 bucket,
             );
@@ -1226,6 +1434,579 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::PistonBody | BlockShape::PistonHead => {
             emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], meta, bucket);
         }
+        BlockShape::Wall => {
+            // 8x16x8 center post + 6x14 connecting arms
+            emit_box_all_faces(
+                light,
+                origin,
+                [0.25, 0.0, 0.25],
+                [0.75, 1.0, 0.75],
+                meta,
+                bucket,
+            );
+            const WALL_ARMS: [(f32, f32, f32, f32); 4] = [
+                (0.75, 0.3125, 1.0, 0.6875),
+                (0.0, 0.3125, 0.25, 0.6875),
+                (0.3125, 0.75, 0.6875, 1.0),
+                (0.3125, 0.0, 0.6875, 0.25),
+            ];
+            for (bit, &(min_x, min_z, max_x, max_z)) in WALL_ARMS.iter().enumerate() {
+                if (fence_connect_mask & (1u8 << bit)) != 0 {
+                    emit_box_all_faces(
+                        light,
+                        origin,
+                        [min_x, 0.0, min_z],
+                        [max_x, 0.875, max_z],
+                        meta,
+                        bucket,
+                    );
+                }
+            }
+        }
+        BlockShape::Lantern => {
+            // Exact Mojang `template_lantern` / `template_hanging_lantern` UV layout:
+            // body sides (0,2)-(6,9), top/bottom (0,9)-(6,15); cap sides (1,0)-(5,2), top/bottom (1,10)-(5,14);
+            // chain link (11,1)-(14,5).
+            let hanging = state.properties.get("hanging").is_some_and(|v| v == "true");
+            let y_off = if hanging { 1.0 / 16.0 } else { 0.0 };
+            let tile = meta.face_tiles[Face::North.index()];
+            let body_uvs = [
+                [0.0, 2.0, 6.0, 9.0],  // East
+                [0.0, 2.0, 6.0, 9.0],  // West
+                [0.0, 9.0, 6.0, 15.0], // Up
+                [0.0, 9.0, 6.0, 15.0], // Down
+                [0.0, 2.0, 6.0, 9.0],  // South
+                [0.0, 2.0, 6.0, 9.0],  // North
+            ];
+            emit_box_px_uvs(
+                light.max(14),
+                origin,
+                [5.0 / 16.0, y_off, 5.0 / 16.0],
+                [11.0 / 16.0, y_off + 7.0 / 16.0, 11.0 / 16.0],
+                tile,
+                body_uvs,
+                meta,
+                bucket,
+            );
+            let cap_uvs = [
+                [1.0, 0.0, 5.0, 2.0],   // East
+                [1.0, 0.0, 5.0, 2.0],   // West
+                [1.0, 10.0, 5.0, 14.0], // Up
+                [1.0, 10.0, 5.0, 14.0], // Down
+                [1.0, 0.0, 5.0, 2.0],   // South
+                [1.0, 0.0, 5.0, 2.0],   // North
+            ];
+            emit_box_px_uvs(
+                light.max(14),
+                origin,
+                [6.0 / 16.0, y_off + 7.0 / 16.0, 6.0 / 16.0],
+                [10.0 / 16.0, y_off + 9.0 / 16.0, 10.0 / 16.0],
+                tile,
+                cap_uvs,
+                meta,
+                bucket,
+            );
+            // Crossed chain loop above top cap (alpha-cutout bucket so body+cap stay 100% opaque!)
+            let chain_bucket = aux_cutout.unwrap_or(bucket);
+            let [bx, by, bz] = origin;
+            let col = shaded_color(meta, Face::North, light.max(12), 255);
+            if hanging {
+                let uv1 = px_uv(tile, [11.0, 1.0, 14.0, 5.0]);
+                let uv2 = px_uv(tile, [11.0, 6.0, 14.0, 12.0]);
+                chain_bucket.push_quad(
+                    [
+                        [bx + 6.5 / 16.0, by + 15.0 / 16.0, bz + 0.5],
+                        [bx + 9.5 / 16.0, by + 15.0 / 16.0, bz + 0.5],
+                        [bx + 9.5 / 16.0, by + 11.0 / 16.0, bz + 0.5],
+                        [bx + 6.5 / 16.0, by + 11.0 / 16.0, bz + 0.5],
+                    ],
+                    uv1,
+                    col,
+                );
+                chain_bucket.push_quad(
+                    [
+                        [bx + 0.5, by + 1.0, bz + 6.5 / 16.0],
+                        [bx + 0.5, by + 1.0, bz + 9.5 / 16.0],
+                        [bx + 0.5, by + 10.0 / 16.0, bz + 9.5 / 16.0],
+                        [bx + 0.5, by + 10.0 / 16.0, bz + 6.5 / 16.0],
+                    ],
+                    uv2,
+                    col,
+                );
+            } else {
+                let uv1 = px_uv(tile, [11.0, 1.0, 14.0, 3.0]);
+                let uv2 = px_uv(tile, [11.0, 10.0, 14.0, 12.0]);
+                let link_y0 = by + 9.0 / 16.0;
+                let link_y1 = by + 11.0 / 16.0;
+                chain_bucket.push_quad(
+                    [
+                        [bx + 6.5 / 16.0, link_y1, bz + 0.5],
+                        [bx + 9.5 / 16.0, link_y1, bz + 0.5],
+                        [bx + 9.5 / 16.0, link_y0, bz + 0.5],
+                        [bx + 6.5 / 16.0, link_y0, bz + 0.5],
+                    ],
+                    uv1,
+                    col,
+                );
+                chain_bucket.push_quad(
+                    [
+                        [bx + 0.5, link_y1, bz + 6.5 / 16.0],
+                        [bx + 0.5, link_y1, bz + 9.5 / 16.0],
+                        [bx + 0.5, link_y0, bz + 9.5 / 16.0],
+                        [bx + 0.5, link_y0, bz + 6.5 / 16.0],
+                    ],
+                    uv2,
+                    col,
+                );
+            }
+        }
+        BlockShape::Chain => {
+            // Exact Mojang `template_chain`: 2 perpendicular crossed planes sampling cols 0..3 and 3..6!
+            let axis = state.properties.get("axis").map(|s| s.as_str()).unwrap_or("y");
+            let tile = meta.face_tiles[Face::North.index()];
+            let uv_a = px_uv(tile, [0.0, 0.0, 3.0, 16.0]);
+            let uv_b = px_uv(tile, [3.0, 0.0, 6.0, 16.0]);
+            let col = shaded_color(meta, Face::Up, light.max(10), 255);
+            let [bx, by, bz] = origin;
+            let lo = 6.5 / 16.0;
+            let hi = 9.5 / 16.0;
+            match axis {
+                "x" => {
+                    bucket.push_quad(
+                        [
+                            [bx, by + hi, bz + 0.5],
+                            [bx, by + lo, bz + 0.5],
+                            [bx + 1.0, by + lo, bz + 0.5],
+                            [bx + 1.0, by + hi, bz + 0.5],
+                        ],
+                        uv_a,
+                        col,
+                    );
+                    bucket.push_quad(
+                        [
+                            [bx, by + 0.5, bz + lo],
+                            [bx, by + 0.5, bz + hi],
+                            [bx + 1.0, by + 0.5, bz + hi],
+                            [bx + 1.0, by + 0.5, bz + lo],
+                        ],
+                        uv_b,
+                        col,
+                    );
+                }
+                "z" => {
+                    bucket.push_quad(
+                        [
+                            [bx + 0.5, by + hi, bz],
+                            [bx + 0.5, by + lo, bz],
+                            [bx + 0.5, by + lo, bz + 1.0],
+                            [bx + 0.5, by + hi, bz + 1.0],
+                        ],
+                        uv_a,
+                        col,
+                    );
+                    bucket.push_quad(
+                        [
+                            [bx + lo, by + 0.5, bz],
+                            [bx + hi, by + 0.5, bz],
+                            [bx + hi, by + 0.5, bz + 1.0],
+                            [bx + lo, by + 0.5, bz + 1.0],
+                        ],
+                        uv_b,
+                        col,
+                    );
+                }
+                _ => {
+                    bucket.push_quad(
+                        [
+                            [bx + lo, by + 1.0, bz + 0.5],
+                            [bx + hi, by + 1.0, bz + 0.5],
+                            [bx + hi, by, bz + 0.5],
+                            [bx + lo, by, bz + 0.5],
+                        ],
+                        uv_a,
+                        col,
+                    );
+                    bucket.push_quad(
+                        [
+                            [bx + 0.5, by + 1.0, bz + lo],
+                            [bx + 0.5, by + 1.0, bz + hi],
+                            [bx + 0.5, by, bz + hi],
+                            [bx + 0.5, by, bz + lo],
+                        ],
+                        uv_b,
+                        col,
+                    );
+                }
+            }
+        }
+        BlockShape::Rod => {
+            let facing = state
+                .properties
+                .get("facing")
+                .map(|s| s.as_str())
+                .unwrap_or("up");
+            let tile = meta.face_tiles[Face::North.index()];
+            let is_lightning = state.name.contains("lightning_rod");
+            let is_end_rod = state.name.contains("end_rod");
+            if is_lightning {
+                let head_uv = [[0.0, 0.0, 4.0, 4.0]; 6];
+                let shaft_uv = [
+                    [0.0, 4.0, 2.0, 16.0],
+                    [0.0, 4.0, 2.0, 16.0],
+                    [0.0, 4.0, 2.0, 6.0],
+                    [0.0, 4.0, 2.0, 6.0],
+                    [0.0, 4.0, 2.0, 16.0],
+                    [0.0, 4.0, 2.0, 16.0],
+                ];
+                let (hmin, hmax) = orient_rod_box([6.0, 12.0, 6.0], [10.0, 16.0, 10.0], facing);
+                let (smin, smax) = orient_rod_box([7.0, 0.0, 7.0], [9.0, 12.0, 9.0], facing);
+                emit_box_px_uvs(light, origin, hmin, hmax, tile, head_uv, meta, bucket);
+                emit_box_px_uvs(light, origin, smin, smax, tile, shaft_uv, meta, bucket);
+            } else if is_end_rod {
+                let base_uv = [
+                    [2.0, 6.0, 6.0, 7.0],
+                    [2.0, 6.0, 6.0, 7.0],
+                    [2.0, 2.0, 6.0, 6.0],
+                    [2.0, 2.0, 6.0, 6.0],
+                    [2.0, 6.0, 6.0, 7.0],
+                    [2.0, 6.0, 6.0, 7.0],
+                ];
+                let rod_uv = [
+                    [0.0, 0.0, 2.0, 15.0],
+                    [0.0, 0.0, 2.0, 15.0],
+                    [2.0, 0.0, 4.0, 2.0],
+                    [2.0, 0.0, 4.0, 2.0],
+                    [0.0, 0.0, 2.0, 15.0],
+                    [0.0, 0.0, 2.0, 15.0],
+                ];
+                let (bmin, bmax) = orient_rod_box([6.0, 0.0, 6.0], [10.0, 1.0, 10.0], facing);
+                let (rmin, rmax) = orient_rod_box([7.0, 1.0, 7.0], [9.0, 16.0, 9.0], facing);
+                emit_box_px_uvs(light.max(14), origin, bmin, bmax, tile, base_uv, meta, bucket);
+                emit_box_px_uvs(light.max(14), origin, rmin, rmax, tile, rod_uv, meta, bucket);
+            } else {
+                // Bamboo stalk etc. (full-tile texture)
+                let (lmin, lmax) = orient_rod_box([6.5, 0.0, 6.5], [9.5, 16.0, 9.5], facing);
+                emit_box_all_faces(light, origin, lmin, lmax, meta, bucket);
+            }
+        }
+        BlockShape::Candle => {
+            let tile = meta.face_tiles[Face::North.index()];
+            let is_pickle = state.name.contains("sea_pickle");
+            let count = state
+                .properties
+                .get("candles")
+                .or_else(|| state.properties.get("pickles"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            if is_pickle {
+                const P_OFFSETS: [(f32, f32, f32); 4] = [
+                    (6.0, 6.0, 6.0),
+                    (3.0, 4.0, 6.0),
+                    (9.0, 8.0, 5.0),
+                    (4.0, 9.0, 7.0),
+                ];
+                let p_uv = [
+                    [12.0, 5.0, 16.0, 11.0],
+                    [8.0, 5.0, 12.0, 11.0],
+                    [4.0, 1.0, 8.0, 5.0],
+                    [8.0, 1.0, 12.0, 5.0],
+                    [0.0, 5.0, 4.0, 11.0],
+                    [4.0, 5.0, 8.0, 11.0],
+                ];
+                for &(ox, oz, h) in &P_OFFSETS[..count] {
+                    emit_box_px_uvs(
+                        light.max(12),
+                        origin,
+                        [ox / 16.0, 0.0, oz / 16.0],
+                        [(ox + 4.0) / 16.0, h / 16.0, (oz + 4.0) / 16.0],
+                        tile,
+                        p_uv,
+                        meta,
+                        bucket,
+                    );
+                }
+            } else {
+                const OFFSETS: [(f32, f32, f32); 4] = [
+                    (7.0, 7.0, 6.0),
+                    (4.0, 5.0, 5.0),
+                    (10.0, 9.0, 4.0),
+                    (5.0, 10.0, 6.0),
+                ];
+                let c_uv = [
+                    [0.0, 8.0, 2.0, 14.0],
+                    [0.0, 8.0, 2.0, 14.0],
+                    [0.0, 6.0, 2.0, 8.0],
+                    [0.0, 14.0, 2.0, 16.0],
+                    [0.0, 8.0, 2.0, 14.0],
+                    [0.0, 8.0, 2.0, 14.0],
+                ];
+                let w_uv = [[0.0, 5.0, 1.0, 6.0]; 6];
+                for &(ox, oz, h) in &OFFSETS[..count] {
+                    emit_box_px_uvs(
+                        light.max(12),
+                        origin,
+                        [ox / 16.0, 0.0, oz / 16.0],
+                        [(ox + 2.0) / 16.0, h / 16.0, (oz + 2.0) / 16.0],
+                        tile,
+                        c_uv,
+                        meta,
+                        bucket,
+                    );
+                    emit_box_px_uvs(
+                        light.max(14),
+                        origin,
+                        [(ox + 0.5) / 16.0, h / 16.0, (oz + 0.5) / 16.0],
+                        [(ox + 1.5) / 16.0, (h + 1.0) / 16.0, (oz + 1.5) / 16.0],
+                        tile,
+                        w_uv,
+                        meta,
+                        bucket,
+                    );
+                }
+            }
+        }
+        BlockShape::Campfire => {
+            // Exact Mojang `template_campfire`: 4 crossed logs using `campfire_log.png` rows 0..8!
+            let tile = meta.face_tiles[Face::North.index()];
+            let log_z_uv = [
+                [0.0, 0.0, 16.0, 4.0], // East (long)
+                [0.0, 0.0, 16.0, 4.0], // West (long)
+                [0.0, 0.0, 16.0, 4.0], // Up
+                [0.0, 0.0, 16.0, 4.0], // Down
+                [0.0, 4.0, 4.0, 8.0],  // South (end)
+                [0.0, 4.0, 4.0, 8.0],  // North (end)
+            ];
+            let log_x_uv = [
+                [0.0, 4.0, 4.0, 8.0],  // East (end)
+                [0.0, 4.0, 4.0, 8.0],  // West (end)
+                [0.0, 0.0, 16.0, 4.0], // Up
+                [0.0, 0.0, 16.0, 4.0], // Down
+                [0.0, 0.0, 16.0, 4.0], // South (long)
+                [0.0, 0.0, 16.0, 4.0], // North (long)
+            ];
+            emit_box_px_uvs(light.max(13), origin, [1.0 / 16.0, 0.0, 0.0], [5.0 / 16.0, 4.0 / 16.0, 1.0], tile, log_z_uv, meta, bucket);
+            emit_box_px_uvs(light.max(13), origin, [11.0 / 16.0, 0.0, 0.0], [15.0 / 16.0, 4.0 / 16.0, 1.0], tile, log_z_uv, meta, bucket);
+            emit_box_px_uvs(light.max(13), origin, [0.0, 3.0 / 16.0, 1.0 / 16.0], [1.0, 7.0 / 16.0, 5.0 / 16.0], tile, log_x_uv, meta, bucket);
+            emit_box_px_uvs(light.max(13), origin, [0.0, 3.0 / 16.0, 11.0 / 16.0], [1.0, 7.0 / 16.0, 15.0 / 16.0], tile, log_x_uv, meta, bucket);
+        }
+    }
+}
+
+#[inline]
+fn px_uv(tile: [u8; 2], rect_px: [f32; 4]) -> [f32; 4] {
+    // Inset slightly inward on all 4 pixel edges so nearest-neighbor sampling never lands
+    // on an adjacent transparent sprite-sheet texel (e.g. col 6 next to lantern cols 0..6).
+    let eps = 0.04;
+    let u0 = if rect_px[2] - rect_px[0] > eps * 2.0 {
+        rect_px[0] + eps
+    } else {
+        rect_px[0]
+    };
+    let u1 = if rect_px[2] - rect_px[0] > eps * 2.0 {
+        rect_px[2] - eps
+    } else {
+        rect_px[2]
+    };
+    let v0 = if rect_px[3] - rect_px[1] > eps * 2.0 {
+        rect_px[1] + eps
+    } else {
+        rect_px[1]
+    };
+    let v1 = if rect_px[3] - rect_px[1] > eps * 2.0 {
+        rect_px[3] - eps
+    } else {
+        rect_px[3]
+    };
+    TextureAtlas::tile_sub_uv(tile, [u0 / 16.0, v0 / 16.0, u1 / 16.0, v1 / 16.0])
+}
+
+fn orient_rod_box(min_px: [f32; 3], max_px: [f32; 3], facing: &str) -> ([f32; 3], [f32; 3]) {
+    let [x0, y0, z0] = [min_px[0] / 16.0, min_px[1] / 16.0, min_px[2] / 16.0];
+    let [x1, y1, z1] = [max_px[0] / 16.0, max_px[1] / 16.0, max_px[2] / 16.0];
+    match facing {
+        "down" => ([x0, 1.0 - y1, z0], [x1, 1.0 - y0, z1]),
+        "east" => ([y0, x0, z0], [y1, x1, z1]),
+        "west" => ([1.0 - y1, x0, z0], [1.0 - y0, x1, z1]),
+        "south" => ([x0, z0, y0], [x1, z1, y1]),
+        "north" => ([x0, z0, 1.0 - y1], [x1, z1, 1.0 - y0]),
+        _ => ([x0, y0, z0], [x1, y1, z1]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_box_px_uvs(
+    light: u8,
+    origin: [f32; 3],
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    tile: [u8; 2],
+    face_uvs_px: [[f32; 4]; 6],
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+) {
+    let eff_light = light.max(10);
+    let [bx, by, bz] = origin;
+    let min = [bx + local_min[0], by + local_min[1], bz + local_min[2]];
+    let max = [bx + local_max[0], by + local_max[1], bz + local_max[2]];
+    for face in Face::ALL {
+        let color = shaded_color(meta, face, eff_light, 255);
+        let uv = px_uv(tile, face_uvs_px[face.index()]);
+        bucket.push_quad(unit_face_corners(face, min, max), uv, color);
+    }
+}
+
+fn emit_box_solid_tile(
+    light: u8,
+    origin: [f32; 3],
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    tile: [u8; 2],
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+) {
+    let eff_light = light.max(10);
+    let [bx, by, bz] = origin;
+    let min = [bx + local_min[0], by + local_min[1], bz + local_min[2]];
+    let max = [bx + local_max[0], by + local_max[1], bz + local_max[2]];
+    let uv = TextureAtlas::tile_uv(tile);
+    for face in Face::ALL {
+        let color = shaded_color(meta, face, eff_light, 255);
+        bucket.push_quad(unit_face_corners(face, min, max), uv, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rotated_banner_box(
+    origin: [f32; 3],
+    cmin: [f32; 3],
+    cmax: [f32; 3],
+    sin_a: f32,
+    cos_a: f32,
+    tile: [u8; 2],
+    light: u8,
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+) {
+    let [bx, by, bz] = origin;
+    let xform = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+        let rx = lx * cos_a - lz * sin_a;
+        let rz = lx * sin_a + lz * cos_a;
+        [bx + 0.5 + rx, by + ly, bz + 0.5 + rz]
+    };
+    let uv = TextureAtlas::tile_uv(tile);
+    let [x0, y0, z0] = cmin;
+    let [x1, y1, z1] = cmax;
+    let faces: [(Face, [[f32; 3]; 4]); 6] = [
+        (Face::South, [xform(x0, y1, z1), xform(x1, y1, z1), xform(x1, y0, z1), xform(x0, y0, z1)]),
+        (Face::North, [xform(x1, y1, z0), xform(x0, y1, z0), xform(x0, y0, z0), xform(x1, y0, z0)]),
+        (Face::East, [xform(x1, y1, z1), xform(x1, y1, z0), xform(x1, y0, z0), xform(x1, y0, z1)]),
+        (Face::West, [xform(x0, y1, z0), xform(x0, y1, z1), xform(x0, y0, z1), xform(x0, y0, z0)]),
+        (Face::Up, [xform(x0, y1, z0), xform(x1, y1, z0), xform(x1, y1, z1), xform(x0, y1, z1)]),
+        (Face::Down, [xform(x0, y0, z1), xform(x1, y0, z1), xform(x1, y0, z0), xform(x0, y0, z0)]),
+    ];
+    for (face, corners) in faces {
+        let color = shaded_color(meta, face, light, 255);
+        bucket.push_quad(corners, uv, color);
+    }
+}
+
+/// Emits a 6-face textured 3D head/skull box centered at `center` with half-extents `half`,
+/// rotated around Y by `(sin_a, cos_a)`. At `angle = 0`, the front face (`face_tiles[North]`)
+/// looks toward `+Z` (South), matching Minecraft's standing skull `rotation=0` convention.
+#[allow(clippy::too_many_arguments)]
+fn emit_rotated_head_box(
+    origin: [f32; 3],
+    center: [f32; 3],
+    half: [f32; 3],
+    sin_a: f32,
+    cos_a: f32,
+    face_tiles: [[u8; 2]; 6],
+    light: u8,
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+) {
+    let [bx, by, bz] = origin;
+    let [cx, cy, cz] = center;
+    let [hx, hy, hz] = half;
+    let xform = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+        let rx = lx * cos_a - lz * sin_a;
+        let rz = lx * sin_a + lz * cos_a;
+        [bx + cx + rx, by + cy + ly, bz + cz + rz]
+    };
+    // face_tiles order: [East=right, West=left, Up=top, Down=bottom, South=back, North=front]
+    let faces: [(Face, [u8; 2], [[f32; 3]; 4]); 6] = [
+        // Front (+Z)
+        (
+            Face::South,
+            face_tiles[Face::North.index()],
+            [
+                xform(-hx, hy, hz),
+                xform(hx, hy, hz),
+                xform(hx, -hy, hz),
+                xform(-hx, -hy, hz),
+            ],
+        ),
+        // Back (-Z)
+        (
+            Face::North,
+            face_tiles[Face::South.index()],
+            [
+                xform(hx, hy, -hz),
+                xform(-hx, hy, -hz),
+                xform(-hx, -hy, -hz),
+                xform(hx, -hy, -hz),
+            ],
+        ),
+        // Character's Left (+X)
+        (
+            Face::East,
+            face_tiles[Face::West.index()],
+            [
+                xform(hx, hy, hz),
+                xform(hx, hy, -hz),
+                xform(hx, -hy, -hz),
+                xform(hx, -hy, hz),
+            ],
+        ),
+        // Character's Right (-X)
+        (
+            Face::West,
+            face_tiles[Face::East.index()],
+            [
+                xform(-hx, hy, -hz),
+                xform(-hx, hy, hz),
+                xform(-hx, -hy, hz),
+                xform(-hx, -hy, -hz),
+            ],
+        ),
+        // Top (+Y)
+        (
+            Face::Up,
+            face_tiles[Face::Up.index()],
+            [
+                xform(-hx, hy, -hz),
+                xform(hx, hy, -hz),
+                xform(hx, hy, hz),
+                xform(-hx, hy, hz),
+            ],
+        ),
+        // Bottom (-Y)
+        (
+            Face::Down,
+            face_tiles[Face::Down.index()],
+            [
+                xform(-hx, -hy, hz),
+                xform(hx, -hy, hz),
+                xform(hx, -hy, -hz),
+                xform(-hx, -hy, -hz),
+            ],
+        ),
+    ];
+    for (face, tile, corners) in faces {
+        let color = shaded_color(meta, face, light, 255);
+        let uv = TextureAtlas::tile_uv(tile);
+        bucket.push_quad(corners, uv, color);
     }
 }
 
@@ -1316,7 +2097,9 @@ pub(crate) fn emit_connected_glass_borders(
         Face::Down => 0.50,
     };
     let f = dir_shade * (light.clamp(4, 15) as f32 / 15.0);
-    let (base_rgb, alpha) = if meta.is_translucent {
+    let (base_rgb, alpha) = if meta.is_barrier {
+        ([255.0, 92.0, 92.0], 215u8)
+    } else if meta.is_translucent {
         let mix = |c: u8| -> f32 { (c as f32) + (255.0 - c as f32) * 0.55 };
         (
             [

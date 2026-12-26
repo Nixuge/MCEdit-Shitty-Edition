@@ -157,12 +157,59 @@ pub(crate) fn list_regions_in_dir(rdir: &Path) -> FormatResult<Vec<(i32, i32)>> 
     Ok(regs)
 }
 
+/// Reads optional `usercache.json` (vanilla/Spigot/Paper server) or `usernamecache.json` (Forge)
+/// from the world directory or its parent server directory to map UUIDs to known player names.
+fn load_save_username_map(root: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let dirs: Vec<&Path> = std::iter::once(root).chain(root.parent()).collect();
+    for dir in dirs {
+        // Vanilla / Spigot / Paper `usercache.json`: [{"name":"Foo","uuid":"..."}]
+        if let Ok(text) = fs::read_to_string(dir.join("usercache.json"))
+            && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            for item in arr {
+                if let (Some(uuid), Some(name)) = (
+                    item.get("uuid").and_then(|v| v.as_str()),
+                    item.get("name").and_then(|v| v.as_str()),
+                ) && !name.trim().is_empty()
+                {
+                    map.entry(uuid.to_ascii_lowercase())
+                        .or_insert_with(|| name.trim().to_string());
+                }
+            }
+        }
+        // Forge `usernamecache.json`: {"uuid":"Foo"}
+        if let Ok(text) = fs::read_to_string(dir.join("usernamecache.json"))
+            && let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            for (uuid, val) in obj {
+                if let Some(name) = val.as_str()
+                    && !name.trim().is_empty()
+                {
+                    map.entry(uuid.to_ascii_lowercase())
+                        .or_insert_with(|| name.trim().to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
 pub(crate) fn load_players_from_root(
     root: &Path,
     player_dirs: &[&str],
 ) -> FormatResult<Vec<PlayerData>> {
     let mut out = Vec::new();
+    let known_names = load_save_username_map(root);
     let (_, level_nbt) = mcedit_nbt::read_nbt_file(root.join("level.dat"), Endianness::Big)?;
+
+    // Minecraft 26.x stores `Data.singleplayer_uuid` (IntArray[4]) instead of embedding `Data.Player`
+    let sp_uuid_26x: Option<String> = level_nbt
+        .get_compound("Data")
+        .and_then(|d| d.get_int_array("singleplayer_uuid"))
+        .filter(|a| a.len() == 4)
+        .map(|a| PlayerData::format_uuid_ints([a[0], a[1], a[2], a[3]]));
+
     if let Some(data) = level_nbt.get_compound("Data")
         && let Some(player_nbt) = data.get_compound("Player")
     {
@@ -177,9 +224,16 @@ pub(crate) fn load_players_from_root(
             dirty: false,
         };
         p.sync_from_nbt();
+        let resolved_name = p
+            .embedded_name()
+            .or_else(|| p.uuid_string().and_then(|u| known_names.get(&u).cloned()));
+        if let Some(name) = resolved_name {
+            p.display_name = format!("{name} (Singleplayer)");
+        }
         out.push(p);
     }
 
+    let mut seen_ids = std::collections::HashSet::new();
     for &dir_name in player_dirs {
         let pdir = root.join(dir_name);
         if !pdir.is_dir() {
@@ -195,9 +249,12 @@ pub(crate) fn load_players_from_root(
                             .and_then(|s| s.to_str())
                             .unwrap_or("unknown")
                             .to_string();
+                        if !seen_ids.insert(stem.clone()) {
+                            continue;
+                        }
                         let mut p = PlayerData {
                             id: stem.clone(),
-                            display_name: stem,
+                            display_name: stem.clone(),
                             is_singleplayer: false,
                             dimension: DimensionId::Overworld,
                             pos: DVec3::ZERO,
@@ -206,6 +263,20 @@ pub(crate) fn load_players_from_root(
                             dirty: false,
                         };
                         p.sync_from_nbt();
+                        let uuid_opt = p.uuid_string();
+                        let is_26x_sp = sp_uuid_26x.is_some()
+                            && uuid_opt
+                                .as_deref()
+                                .is_some_and(|u| sp_uuid_26x.as_deref() == Some(u));
+                        let found_name = p
+                            .embedded_name()
+                            .or_else(|| uuid_opt.as_ref().and_then(|u| known_names.get(u).cloned()));
+                        p.display_name = match (found_name, is_26x_sp) {
+                            (Some(name), true) => format!("{name} (Singleplayer)"),
+                            (Some(name), false) => name,
+                            (None, true) => format!("{stem} (Singleplayer)"),
+                            (None, false) => stem,
+                        };
                         out.push(p);
                     }
                     Err(e) => {
@@ -215,6 +286,11 @@ pub(crate) fn load_players_from_root(
             }
         }
     }
+    out.sort_by(|a, b| {
+        b.is_singleplayer
+            .cmp(&a.is_singleplayer)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
     Ok(out)
 }
 

@@ -299,6 +299,7 @@ Keeps the opened world, decoded chunk cache, and headless GPU renderer (with upl
   "show_hidden_ores": false,
   "fast_leaves": false,
   "clear_glass": true,
+  "old_textures": false,
   "rough_graphics": false,
   "black_skybox": false
 }
@@ -318,6 +319,19 @@ All fields except `output` are optional and default to the values shown above (n
 {"op":"quit"}
 EOF
 ```
+
+---
+
+### 8. `assets` — Official Mojang Textures Cache
+```bash
+mcedit-cli assets status [--json]
+mcedit-cli assets update [--old-textures] [--json]
+mcedit-cli assets clear [--json]
+```
+MCEdit does not bundle copyrighted Mojang textures. Both `mcedit-rs` and `mcedit-cli` automatically share the same local Mojang asset cache:
+- If assets have been downloaded (either via the `mcedit-rs` setup screen/settings or `mcedit-cli assets update`), renders automatically use official Mojang textures for all blocks up to the latest Minecraft release.
+- Pass `--old-textures` to `assets update` to also download the official 1.12.2 classic texture overlay, and pass `--old-textures` to `shot` / `map` / `compare` (or `"old_textures": true` in `session`) to render with classic 1.12.2 textures.
+- If no Mojang assets have been downloaded yet, `mcedit-cli` cleanly falls back to procedural offline colors.
 
 ---
 

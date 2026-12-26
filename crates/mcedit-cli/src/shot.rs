@@ -59,6 +59,8 @@ pub struct ShotRequest {
     pub show_hidden_ores: bool,
     pub fast_leaves: bool,
     pub clear_glass: bool,
+    pub barrier_glass_style: bool,
+    pub old_textures: bool,
     pub rough_graphics: bool,
     pub black_skybox: bool,
 }
@@ -99,6 +101,8 @@ impl Default for ShotRequest {
             show_hidden_ores: false,
             fast_leaves: false,
             clear_glass: true,
+            barrier_glass_style: false,
+            old_textures: false,
             rough_graphics: false,
             black_skybox: false,
         }
@@ -870,6 +874,7 @@ pub fn execute_shot(
         dim,
         fast_leaves: req.fast_leaves,
         clear_glass: req.clear_glass,
+        barrier_glass_style: req.barrier_glass_style,
         rough_graphics: req.rough_graphics,
         show_hidden_ores: req.show_hidden_ores,
         show_barriers: req.show_barriers,
@@ -880,6 +885,7 @@ pub fn execute_shot(
     let mesh_opts = MeshOptions {
         fast_leaves: req.fast_leaves,
         clear_glass: req.clear_glass,
+        barrier_glass_style: req.barrier_glass_style,
         rough_graphics: req.rough_graphics,
         show_hidden_ores: req.show_hidden_ores,
         hide_barriers: !req.show_barriers,
@@ -1053,6 +1059,9 @@ pub fn parse_shot_flag(
         "--show-hidden-ores" => req.show_hidden_ores = true,
         "--fast-leaves" => req.fast_leaves = true,
         "--clear-glass" => req.clear_glass = true,
+        "--no-clear-glass" => req.clear_glass = false,
+        "--barrier-glass" => req.barrier_glass_style = true,
+        "--old-textures" => req.old_textures = true,
         "--rough-graphics" => req.rough_graphics = true,
         "--black-skybox" => req.black_skybox = true,
         _ => return Ok(false),
@@ -1097,7 +1106,7 @@ pub fn run_shot_cli(args: &[String], default_2d: bool) -> Result<(), String> {
                        --highlight-box x1,y1,z1..x2,y2,z2\n  \
                        --resource-pack <pack.zip>\n  \
                        --sign-text / --no-sign-text, --chunk-borders, --floor-grid, --entities\n  \
-                       --show-barriers, --show-hidden-ores, --fast-leaves, --clear-glass, --black-skybox\n  \
+                       --show-barriers, --show-hidden-ores, --fast-leaves, --clear-glass, --no-clear-glass, --old-textures, --black-skybox\n  \
                        --dim overworld|nether|end|ID, --json"
                 );
                 return Ok(());
@@ -1124,7 +1133,9 @@ pub fn run_shot_cli(args: &[String], default_2d: bool) -> Result<(), String> {
         req.height,
         req.resource_pack.as_deref(),
         req.clear_glass,
-        &ctx.registry.read(),
+        req.barrier_glass_style,
+        req.old_textures,
+        &mut ctx.registry.write(),
     )?;
     let report = execute_shot(&mut ctx, &mut gpu, &req)?;
 

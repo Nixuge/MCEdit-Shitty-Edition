@@ -1,6 +1,6 @@
 use crate::atlas::LodColorTable;
 use crate::mesher::{
-    ChunkNeighborSnapshot, FENCE_DIRS, GreedySliceQuad, LodTileOccupancy, MeshBucket, MeshOptions,
+    ChunkNeighborSnapshot, FENCE_DIRS, GreedySliceQuad, LodTileOccupancy, MeshOptions,
     PackedCubeQuad, SectionMeshData, connects_to_fence, emit_connected_glass_borders,
     emit_lod_voxel_faces, emit_non_cube_shape, face_tangent_axes, greedy_merge_2d, is_cube_shape,
     is_ore, mesh_chunk_full, mesh_lod_overhead_tile, mesh_lod_voxel_tile, mesh_section_into,
@@ -484,8 +484,11 @@ fn mesh_section_compare_into(
                     let fast_leaves = opts.fast_leaves;
                     let treat_leaves_opaque =
                         opts.rough_graphics || (fast_leaves && meta.shape == BlockShape::Leaves);
+                    let barrier_as_glass = opts.barrier_glass_style && meta.is_barrier;
                     let is_trans = !opts.rough_graphics
-                        && (meta.is_translucent || (opts.clear_glass && meta.is_glass));
+                        && (meta.is_translucent
+                            || (opts.clear_glass && meta.is_glass)
+                            || barrier_as_glass);
 
                     let nx = lx as i32 + n.x;
                     let ny = ly as i32 + n.y;
@@ -728,8 +731,10 @@ fn mesh_section_compare_into(
                     continue;
                 }
 
-                let fence_mask = if matches!(meta.shape, BlockShape::Fence | BlockShape::FenceGate)
-                {
+                let fence_mask = if matches!(
+                    meta.shape,
+                    BlockShape::Fence | BlockShape::FenceGate | BlockShape::Wall
+                ) {
                     let mut mask = 0u8;
                     for (bit, &(dx, dz)) in FENCE_DIRS.iter().enumerate() {
                         let (nb, nslot) = get_cell(lx as i32 + dx, ly as i32, lz as i32 + dz);
@@ -743,15 +748,58 @@ fn mesh_section_compare_into(
                 };
 
                 let block_light = get_light(lx as i32, ly as i32, lz as i32, slot);
-                let bucket: &mut MeshBucket = match slot {
-                    SLOT_MISMATCH_RED => &mut out.diff_red,
-                    SLOT_ONLY_A_GRAY => &mut out.diff_gray_a,
-                    SLOT_ONLY_B_GRAY => &mut out.diff_gray_b,
-                    _ => non_cube_bucket(out, meta, opts),
-                };
                 let state = reg.get_state(id);
                 let world_pos = glam::IVec3::new(chunk_wx0 + lx as i32, wy, chunk_wz0 + lz as i32);
-                emit_non_cube_shape(world_pos, block_light, state, meta, bucket, fence_mask);
+                match slot {
+                    SLOT_MISMATCH_RED => emit_non_cube_shape(
+                        world_pos,
+                        block_light,
+                        state,
+                        meta,
+                        &mut out.diff_red,
+                        None,
+                        fence_mask,
+                    ),
+                    SLOT_ONLY_A_GRAY => emit_non_cube_shape(
+                        world_pos,
+                        block_light,
+                        state,
+                        meta,
+                        &mut out.diff_gray_a,
+                        None,
+                        fence_mask,
+                    ),
+                    SLOT_ONLY_B_GRAY => emit_non_cube_shape(
+                        world_pos,
+                        block_light,
+                        state,
+                        meta,
+                        &mut out.diff_gray_b,
+                        None,
+                        fence_mask,
+                    ),
+                    _ if meta.shape == BlockShape::Lantern => emit_non_cube_shape(
+                        world_pos,
+                        block_light,
+                        state,
+                        meta,
+                        &mut out.opaque,
+                        Some(&mut out.alpha_cutout),
+                        fence_mask,
+                    ),
+                    _ => {
+                        let bucket = non_cube_bucket(out, meta, opts);
+                        emit_non_cube_shape(
+                            world_pos,
+                            block_light,
+                            state,
+                            meta,
+                            bucket,
+                            None,
+                            fence_mask,
+                        );
+                    }
+                }
             }
         }
     }

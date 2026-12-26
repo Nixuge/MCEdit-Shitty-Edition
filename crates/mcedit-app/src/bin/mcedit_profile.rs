@@ -352,7 +352,10 @@ fn main() {
 
     // ---- Phase 5: distant LOD voxel tiles
     section("Phase 5: distant LOD voxel tiles (step 2)");
-    let palette = TextureAtlas::default_atlas().build_lod_colors(&reg.read());
+    let palette = {
+        let r = reg.read();
+        TextureAtlas::fallback_atlas(&r).build_lod_colors(&r)
+    };
     let min_y = world.min_y();
     let r2 = (args.detail_radius * args.detail_radius) as i64;
     let mut tiles: AHashMap<(i32, i32), Vec<ChunkPos>> = AHashMap::new();

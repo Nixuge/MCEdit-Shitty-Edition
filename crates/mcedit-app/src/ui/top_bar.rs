@@ -349,6 +349,13 @@ fn draw_in_window_menus(
         );
         menu_toggle(
             ui,
+            editor.effective_use_old_textures(),
+            "Old Textures (1.12.2)",
+            MenuCommand::ToggleOldTextures,
+            &mut cmd,
+        );
+        menu_toggle(
+            ui,
             editor.config.rough_graphics,
             "Rough Graphics",
             MenuCommand::ToggleRoughGraphics,
@@ -452,6 +459,19 @@ fn draw_in_window_menus(
             &mut cmd,
         );
         ui.separator();
+        if editor.config.resource_pack_path.is_some() {
+            let toggle_pack_lbl = menu_label_with_key(
+                "Enable Texture Pack",
+                editor.config.binding_for(KeyAction::ToggleResourcePack),
+            );
+            menu_toggle(
+                ui,
+                editor.config.resource_pack_enabled,
+                toggle_pack_lbl.as_ref(),
+                MenuCommand::ToggleResourcePack,
+                &mut cmd,
+            );
+        }
         if ui.button("Load Resource Pack...").clicked() {
             ui.close();
             cmd = Some(MenuCommand::LoadResourcePack);

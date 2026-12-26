@@ -687,6 +687,7 @@ pub fn execute_compare(
             dim,
             fast_leaves: req.shot.fast_leaves,
             clear_glass: req.shot.clear_glass,
+            barrier_glass_style: req.shot.barrier_glass_style,
             rough_graphics: req.shot.rough_graphics,
             show_hidden_ores: req.shot.show_hidden_ores,
             show_barriers: req.shot.show_barriers,
@@ -697,6 +698,7 @@ pub fn execute_compare(
         let mesh_opts = MeshOptions {
             fast_leaves: req.shot.fast_leaves,
             clear_glass: req.shot.clear_glass,
+            barrier_glass_style: req.shot.barrier_glass_style,
             rough_graphics: req.shot.rough_graphics,
             show_hidden_ores: req.shot.show_hidden_ores,
             hide_barriers: !req.shot.show_barriers,
@@ -848,7 +850,9 @@ pub fn run_compare_cli(args: &[String]) -> Result<(), String> {
             req.shot.height,
             req.shot.resource_pack.as_deref(),
             req.shot.clear_glass,
-            &ctx_a.registry.read(),
+            req.shot.barrier_glass_style,
+            req.shot.old_textures,
+            &mut ctx_a.registry.write(),
         )?)
     } else {
         None

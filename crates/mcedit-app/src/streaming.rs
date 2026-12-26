@@ -814,6 +814,7 @@ impl ChunkStreamer {
             let mesh_opts = MeshOptions {
                 fast_leaves: ctx.config.fast_leaves,
                 clear_glass: ctx.config.clear_glass,
+                barrier_glass_style: ctx.config.barrier_glass_style,
                 rough_graphics: ctx.config.rough_graphics,
                 show_hidden_ores: ctx.config.show_hidden_ores,
                 hide_barriers: !ctx.config.show_barriers,

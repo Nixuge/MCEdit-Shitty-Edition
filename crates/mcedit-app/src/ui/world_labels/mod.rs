@@ -243,8 +243,14 @@ impl WorldLabelsCache {
         let reg = editor.registry.read();
         let hovered_bp = editor.hover_hit.map(|h| h.block_pos);
 
-        const MAX_ENTITY_DIST: f32 = 64.0;
-        const MAX_ENTITY_PRE_DIST_SQ: f32 = (MAX_ENTITY_DIST + 4.0) * (MAX_ENTITY_DIST + 4.0);
+        let max_entity_dist = editor.config.entity_label_distance.clamp(8.0, 256.0);
+        let max_entity_pre_dist_sq = (max_entity_dist + 4.0) * (max_entity_dist + 4.0);
+        let entity_scan_r = if show_entities {
+            ((max_entity_dist / 16.0).ceil() as i32).clamp(2, 16)
+        } else {
+            0
+        };
+        let scan_r = entity_scan_r.max(if show_sign_cmds { 4 } else { 0 });
         const MAX_ENTITIES: usize = 120;
         const MAX_SIGN_CMD_DIST: f32 = 40.0;
         const MAX_SIGN_CMDS: usize = 64;
@@ -258,7 +264,7 @@ impl WorldLabelsCache {
                 if p.dimension == dim {
                     let world_p = Vec3::new(p.pos.x as f32, p.pos.y as f32 + 2.15, p.pos.z as f32);
                     let dist = cam_pos.distance(world_p);
-                    if dist <= MAX_ENTITY_DIST
+                    if dist <= max_entity_dist
                         && let Some(screen_p) = project_world_to_screen(vp, world_p, screen_rect)
                     {
                         let mut player_spans = Vec::new();
@@ -280,9 +286,9 @@ impl WorldLabelsCache {
             }
         }
 
-        // 2. Scan loaded chunks in +/- 4 chunk radius around camera
-        for dz in -4..=4 {
-            for dx in -4..=4 {
+        // 2. Scan loaded chunks in configured radius around camera
+        for dz in -scan_r..=scan_r {
+            for dx in -scan_r..=scan_r {
                 let cp = ChunkPos::new(cam_cp.cx() + dx, cam_cp.cz() + dz);
                 let Some(chunk) = world.get_loaded_chunk(dim, cp) else {
                     continue;
@@ -292,7 +298,7 @@ impl WorldLabelsCache {
                         let Some(raw_pos) = entity_raw_pos(ent) else {
                             continue;
                         };
-                        if cam_pos.distance_squared(raw_pos) > MAX_ENTITY_PRE_DIST_SQ {
+                        if cam_pos.distance_squared(raw_pos) > max_entity_pre_dist_sq {
                             continue;
                         }
                         // Conservative frustum pre-cull before NBT string/JSON extraction
@@ -310,7 +316,7 @@ impl WorldLabelsCache {
                         }
                         if let Some(ed) = extract_entity_display(ent, &reg) {
                             let dist = cam_pos.distance(ed.pos);
-                            if dist <= MAX_ENTITY_DIST
+                            if dist <= max_entity_dist
                                 && let Some(screen_p) =
                                     project_world_to_screen(vp, ed.pos, screen_rect)
                             {
@@ -319,7 +325,11 @@ impl WorldLabelsCache {
                         }
                     }
                 }
-                if show_sign_cmds && !chunk.block_entities.is_empty() {
+                if show_sign_cmds
+                    && dx.abs() <= 4
+                    && dz.abs() <= 4
+                    && !chunk.block_entities.is_empty()
+                {
                     let signs = self.signs_for_chunk(dim, cp, chunk);
                     for sign in signs.iter() {
                         if sign.click_commands.is_empty() {
@@ -374,8 +384,11 @@ impl WorldLabelsCache {
         // Draw furthest first, and hovered sign last (always on top)
         sign_cmds.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.total_cmp(&a.0)));
 
-        self.entity_icons
-            .sync_resource_pack(editor.config.resource_pack_path.as_deref());
+        self.entity_icons.sync_resource_pack(
+            editor.effective_resource_pack(),
+            editor.effective_use_old_textures(),
+            editor.atlas_generation,
+        );
 
         let layer_id =
             egui::LayerId::new(egui::Order::Background, egui::Id::unique("world_labels"));
@@ -402,7 +415,7 @@ impl WorldLabelsCache {
             if spans_has_obfuscated(&ent.primary_name) {
                 any_obfuscated = true;
             }
-            let fade = ((MAX_ENTITY_DIST - dist) / 12.0).clamp(0.0, 1.0);
+            let fade = ((max_entity_dist - dist) / 12.0).clamp(0.0, 1.0);
             if ent.mc_nametag_only
                 && let Some(font_tex_id) = mc_font_tex_id
             {

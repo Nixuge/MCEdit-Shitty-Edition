@@ -1,0 +1,45 @@
+MCEdit-Unified External URL API (mcedit://)
+===========================================
+
+SETUP & GUARDRAILS
+------------------
+- Disabled by default. Enable in: Settings > External API.
+- Default confirmation mode: "Always ask before opening" popup.
+  Can be switched to "Auto-open without asking" in Settings > External API
+  (unsaved edits in the current world always trigger a warning prompt).
+- Only valid Minecraft worlds (folder with level.dat, or level.dat file)
+  are accepted; paths are canonicalized before display.
+- Register the OS handler via Settings > External API > Register mcedit:// Handler
+  (macOS: requires running from MCEdit-Unified.app; Linux: ~/.local/share/applications;
+  Windows: HKCU\Software\Classes\mcedit).
+
+ENDPOINTS
+---------
+1. Open a world:
+   mcedit://open?path=<URL_ENCODED_PATH>[&dim=<DIM>][&pos=<X,Y,Z>][&yaw=<DEG>][&pitch=<DEG>]
+
+   Required:
+     path (or world)   Absolute path to a world folder or level.dat (URL-encoded).
+   Optional:
+     dim (or dimension) overworld | nether | end | <integer_id>
+     pos               Camera teleport coordinates: x,y,z (e.g. 12.5,70,-45)
+     yaw               Camera yaw in degrees
+     pitch             Camera pitch in degrees (-89.9 to 89.9)
+
+2. Compare two worlds:
+   mcedit://compare?a=<URL_ENCODED_A>&b=<URL_ENCODED_B>[&offset=<X,Y,Z>][&dim=<DIM>][&pos=<X,Y,Z>][&yaw=<DEG>][&pitch=<DEG>]
+
+   Required:
+     a (or world_a)    World A path (URL-encoded).
+     b (or world_b)    World B path (URL-encoded).
+   Optional:
+     offset            Sub-chunk block alignment offset: x,y,z (integers)
+     dim, pos, yaw, pitch (same as open)
+
+LAUNCH EXAMPLES (WORKS WHEN CLOSED OR ALREADY RUNNING)
+------------------------------------------------------
+  macOS:   open "mcedit://open?path=/Users/you/saves/My%20World&dim=overworld&pos=0,80,0"
+  Linux:   xdg-open "mcedit://open?path=/home/you/.minecraft/saves/My%20World"
+  Windows: start "" "mcedit://open?path=C%3A%5CUsers%5Cyou%5Csaves%5CMy%20World"
+  CLI:     mcedit-rs "mcedit://open?path=/path/to/world"
+           mcedit-rs --new-window /path/to/world   (force separate window)

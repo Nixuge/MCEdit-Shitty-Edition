@@ -14,6 +14,7 @@ pub struct SceneCacheKey {
     pub dim: DimensionId,
     pub fast_leaves: bool,
     pub clear_glass: bool,
+    pub barrier_glass_style: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub show_barriers: bool,
@@ -32,6 +33,8 @@ pub struct HeadlessRenderer {
     pub scene_key: Option<SceneCacheKey>,
     loaded_pack: Option<PathBuf>,
     clear_glass: bool,
+    barrier_glass_style: bool,
+    old_textures: bool,
     target_size: (u32, u32),
 }
 
@@ -41,7 +44,9 @@ impl HeadlessRenderer {
         height: u32,
         resource_pack: Option<&Path>,
         clear_glass: bool,
-        reg: &BlockRegistry,
+        barrier_glass_style: bool,
+        old_textures: bool,
+        reg: &mut BlockRegistry,
     ) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
@@ -68,7 +73,13 @@ impl HeadlessRenderer {
         )
         .map_err(|e| format!("failed to create wgpu device: {e}"))?;
 
-        let atlas = TextureAtlas::load(resource_pack, clear_glass);
+        let atlas = TextureAtlas::load_from_default_cache(
+            reg,
+            old_textures,
+            resource_pack,
+            clear_glass,
+            barrier_glass_style,
+        );
         let lod_colors = atlas.build_lod_colors(reg);
         let renderer = WorldRenderer::new(
             &device,
@@ -90,6 +101,8 @@ impl HeadlessRenderer {
             scene_key: None,
             loaded_pack: resource_pack.map(Path::to_path_buf),
             clear_glass,
+            barrier_glass_style,
+            old_textures,
             target_size: (w, h),
         })
     }
@@ -104,16 +117,35 @@ impl HeadlessRenderer {
         }
     }
 
-    pub fn sync_atlas(&mut self, pack: Option<&Path>, clear_glass: bool, reg: &BlockRegistry) {
-        if self.loaded_pack.as_deref() == pack && self.clear_glass == clear_glass {
+    pub fn sync_atlas(
+        &mut self,
+        pack: Option<&Path>,
+        clear_glass: bool,
+        barrier_glass_style: bool,
+        old_textures: bool,
+        reg: &mut BlockRegistry,
+    ) {
+        if self.loaded_pack.as_deref() == pack
+            && self.clear_glass == clear_glass
+            && self.barrier_glass_style == barrier_glass_style
+            && self.old_textures == old_textures
+        {
             return;
         }
-        let atlas = TextureAtlas::load(pack, clear_glass);
+        let atlas = TextureAtlas::load_from_default_cache(
+            reg,
+            old_textures,
+            pack,
+            clear_glass,
+            barrier_glass_style,
+        );
         self.lod_colors = atlas.build_lod_colors(reg);
         self.renderer
             .update_atlas(&self.device, &self.queue, &atlas);
         self.loaded_pack = pack.map(Path::to_path_buf);
         self.clear_glass = clear_glass;
+        self.barrier_glass_style = barrier_glass_style;
+        self.old_textures = old_textures;
         self.scene_key = None;
     }
 

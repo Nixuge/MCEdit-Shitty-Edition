@@ -27,6 +27,7 @@ pub enum KeyAction {
     FlipX,
     MirrorZ,
     ToggleBarriers,
+    ToggleResourcePack,
     PrevWorldInFolder,
     NextWorldInFolder,
 }
@@ -51,7 +52,7 @@ impl KeyCategory {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -73,6 +74,7 @@ impl KeyAction {
         Self::FlipX,
         Self::MirrorZ,
         Self::ToggleBarriers,
+        Self::ToggleResourcePack,
         Self::PrevWorldInFolder,
         Self::NextWorldInFolder,
     ];
@@ -99,9 +101,10 @@ impl KeyAction {
             | Self::Roll
             | Self::FlipX
             | Self::MirrorZ => KeyCategory::Editing,
-            Self::ToggleBarriers | Self::PrevWorldInFolder | Self::NextWorldInFolder => {
-                KeyCategory::ViewAndWorlds
-            }
+            Self::ToggleBarriers
+            | Self::ToggleResourcePack
+            | Self::PrevWorldInFolder
+            | Self::NextWorldInFolder => KeyCategory::ViewAndWorlds,
         }
     }
 
@@ -142,6 +145,7 @@ impl KeyAction {
             Self::FlipX => "F",
             Self::MirrorZ => "G",
             Self::ToggleBarriers => "B",
+            Self::ToggleResourcePack => "P",
             Self::PrevWorldInFolder => ",",
             Self::NextWorldInFolder => ".",
         }
@@ -170,6 +174,7 @@ impl KeyAction {
             KeyAction::FlipX => "Flip Vertical / X",
             KeyAction::MirrorZ => "Mirror Z",
             KeyAction::ToggleBarriers => "Show / Hide Barrier Blocks",
+            KeyAction::ToggleResourcePack => "Toggle Texture Pack On / Off",
             KeyAction::PrevWorldInFolder => "Previous World in Folder",
             KeyAction::NextWorldInFolder => "Next World in Folder",
         }
@@ -238,6 +243,24 @@ impl FileMenuEscapeBehavior {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ExternalOpenConfirm {
+    #[default]
+    AlwaysAsk,
+    AutoOpen,
+}
+
+impl ExternalOpenConfirm {
+    pub const ALL: [Self; 2] = [Self::AlwaysAsk, Self::AutoOpen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlwaysAsk => "Always ask before opening (\"Are you sure?\" popup)",
+            Self::AutoOpen => "Auto-open without asking (still asks on unsaved edits)",
+        }
+    }
+}
+
 pub const DEFAULT_ACCENT_COLOR: [u8; 3] = [0xFC, 0xA0, 0x02]; // #fca002
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +275,10 @@ pub struct AppConfig {
     pub max_copies: usize,
     pub fast_leaves: bool,
     pub clear_glass: bool,
+    pub barrier_glass_style: bool,
+    pub auto_old_textures: bool,
+    pub use_old_textures: bool,
+    pub skipped_asset_setup: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub show_barriers: bool,
@@ -260,6 +287,7 @@ pub struct AppConfig {
     pub show_sign_text: bool,
     pub show_sign_commands: bool,
     pub show_entity_labels: bool,
+    pub entity_label_distance: f32,
     pub show_block_hud: bool,
     pub show_chunk_borders: bool,
     pub show_floor_grid: bool,
@@ -274,7 +302,11 @@ pub struct AppConfig {
     pub fly_mode: bool,
     pub autobrake: bool,
     pub keep_position_on_reload: bool,
+    pub resolve_player_names: bool,
+    pub external_open_enabled: bool,
+    pub external_open_confirm: ExternalOpenConfirm,
     pub resource_pack_path: Option<PathBuf>,
+    pub resource_pack_enabled: bool,
     pub recent_worlds: Vec<PathBuf>,
     pub last_browser_dir: Option<PathBuf>,
     pub keybinds: BTreeMap<KeyAction, String>,
@@ -297,6 +329,10 @@ impl Default for AppConfig {
             max_copies: 32,
             fast_leaves: false,
             clear_glass: true,
+            barrier_glass_style: false,
+            auto_old_textures: false,
+            use_old_textures: false,
+            skipped_asset_setup: false,
             rough_graphics: false,
             show_hidden_ores: false,
             show_barriers: true,
@@ -305,6 +341,7 @@ impl Default for AppConfig {
             show_sign_text: true,
             show_sign_commands: true,
             show_entity_labels: true,
+            entity_label_distance: 64.0,
             show_block_hud: true,
             show_chunk_borders: false,
             show_floor_grid: true,
@@ -319,7 +356,11 @@ impl Default for AppConfig {
             fly_mode: false,
             autobrake: true,
             keep_position_on_reload: false,
+            resolve_player_names: false,
+            external_open_enabled: false,
+            external_open_confirm: ExternalOpenConfirm::AlwaysAsk,
             resource_pack_path: None,
+            resource_pack_enabled: true,
             recent_worlds: Vec::new(),
             last_browser_dir: None,
             keybinds,

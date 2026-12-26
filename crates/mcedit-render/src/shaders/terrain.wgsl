@@ -73,8 +73,8 @@ fn vs_packed_quad(@builtin(vertex_index) vid: u32) -> VsOutPacked {
     let dv = f32(((w0 >> 28u) & 0xFu) + 1u);
 
     let face = w1 & 0x7u;
-    let tile_col = f32((w1 >> 3u) & 0x1Fu);
-    let tile_row = f32((w1 >> 8u) & 0x1Fu);
+    let tile_col = f32((w1 >> 3u) & 0x3Fu);
+    let tile_row = f32((w1 >> 9u) & 0x3Fu);
     let is_liquid = (w1 & 0x80000000u) != 0u;
 
     let x0 = u_packed.origin_x + lx;
@@ -127,18 +127,18 @@ fn vs_packed_quad(@builtin(vertex_index) vid: u32) -> VsOutPacked {
     var out: VsOutPacked;
     out.clip_pos = u_cam.view_proj * vec4<f32>(pos, 1.0);
     out.uv = uv;
-    // Pass packed 6-bit RGB + bit 18 (is_liquid) flat per triangle
-    out.color_packed = w1 >> 13u;
+    // Pass packed RGB565 + bit 16 (is_liquid) flat per triangle
+    out.color_packed = w1 >> 15u;
     // Offset slightly inward along face normal so boundary faces belong strictly to their own block
     out.sample_pos = pos - face_n * 0.01;
     return out;
 }
 
 fn unpack_flat_color(cp: u32) -> vec4<f32> {
-    let r = f32(cp & 0x3Fu) * (1.0 / 63.0);
-    let g = f32((cp >> 6u) & 0x3Fu) * (1.0 / 63.0);
-    let b = f32((cp >> 12u) & 0x3Fu) * (1.0 / 63.0);
-    let a = select(1.0, 200.0 / 255.0, (cp & 0x40000u) != 0u);
+    let r = f32(cp & 0x1Fu) * (1.0 / 31.0);
+    let g = f32((cp >> 5u) & 0x3Fu) * (1.0 / 63.0);
+    let b = f32((cp >> 11u) & 0x1Fu) * (1.0 / 31.0);
+    let a = select(1.0, 200.0 / 255.0, (cp & 0x10000u) != 0u);
     return vec4<f32>(r, g, b, a);
 }
 
@@ -146,7 +146,7 @@ fn sample_atlas_mip(raw_uv: vec2<f32>) -> vec4<f32> {
     // Fast scalar mip LOD via textureSampleLevel (avoids expensive textureSampleGrad path
     // on Apple Silicon while keeping 5-level per-tile mip L1 cache hits and zero tile seams).
     let is_tiled = raw_uv.x >= 1.5;
-    let scale = select(512.0, 16.0, is_tiled);
+    let scale = select(1024.0, 16.0, is_tiled);
     let ddx = dpdx(raw_uv) * scale;
     let ddy = dpdy(raw_uv) * scale;
     let rho_sq = max(dot(ddx, ddx), dot(ddy, ddy));
@@ -161,7 +161,7 @@ fn resolve_atlas_uv(raw_uv: vec2<f32>) -> vec2<f32> {
         let row = floor(raw_uv.y * 0.03125);
         let lu = clamp(fract(raw_uv.x), 0.0032, 0.9968);
         let lv = clamp(fract(raw_uv.y), 0.0032, 0.9968);
-        return vec2<f32>((col + lu) * 0.03125, (row + lv) * 0.03125);
+        return vec2<f32>((col + lu) * 0.015625, (row + lv) * 0.015625);
     }
     return raw_uv;
 }

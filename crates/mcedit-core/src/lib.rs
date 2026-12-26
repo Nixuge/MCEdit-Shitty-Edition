@@ -4,6 +4,7 @@ pub mod compare;
 pub mod format;
 pub mod lighting;
 pub mod math;
+pub mod modern_blocks;
 pub mod ops;
 pub mod profiler;
 pub mod rotation;
@@ -26,7 +27,10 @@ pub fn hide_barriers() -> bool {
     HIDE_BARRIERS.load(Ordering::Relaxed)
 }
 
-pub use block::{BlockMeta, BlockRegistry, BlockShape, BlockState, BlockStateId, TintKind};
+pub use block::{
+    BlockMeta, BlockRegistry, BlockShape, BlockState, BlockStateId, DynamicBlockVisual, TintKind,
+    canonical_modern_block_name,
+};
 pub use chunk::{BiomeStorage, Chunk};
 pub use compare::{CompareConfig, CompareViewMode, DiffKind, classify_block_diff, is_effective_air};
 pub use format::{
@@ -35,6 +39,7 @@ pub use format::{
 };
 pub use lighting::LightingEngine;
 pub use math::{BoundingBox, ChunkPos, Face};
+pub use modern_blocks::{MODERN_TILE_SPECS, ModernTileSpec, TilePattern, TileSynth, modern_slot};
 pub use ops::{
     AnalysisResult, CopyFromFormatOptions, CopyOptions, FlatlandLayer, analyze_box,
     copy_from_format_in_box, create_flatland_chunk, default_flatland_layers,

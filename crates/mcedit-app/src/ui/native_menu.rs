@@ -25,6 +25,7 @@ pub enum MenuCommand {
     Toggle2DView,
     ToggleFastLeaves,
     ToggleClearGlass,
+    ToggleOldTextures,
     ToggleRoughGraphics,
     ToggleHiddenOres,
     ToggleBarriers,
@@ -37,6 +38,7 @@ pub enum MenuCommand {
     ToggleChunkBorders,
     ToggleFloorGrid,
     ToggleBlackSkybox,
+    ToggleResourcePack,
     LoadResourcePack,
     ResetDefaultTextures,
     OpenSettings,
@@ -65,6 +67,7 @@ impl MenuCommand {
             Self::Toggle2DView => "view.chunk_2d",
             Self::ToggleFastLeaves => "view.fast_leaves",
             Self::ToggleClearGlass => "view.clear_glass",
+            Self::ToggleOldTextures => "view.old_textures",
             Self::ToggleRoughGraphics => "view.rough_graphics",
             Self::ToggleHiddenOres => "view.hidden_ores",
             Self::ToggleBarriers => "view.barriers",
@@ -77,6 +80,7 @@ impl MenuCommand {
             Self::ToggleChunkBorders => "view.chunk_borders",
             Self::ToggleFloorGrid => "view.floor_grid",
             Self::ToggleBlackSkybox => "view.black_skybox",
+            Self::ToggleResourcePack => "view.toggle_resource_pack",
             Self::LoadResourcePack => "view.load_resource_pack",
             Self::ResetDefaultTextures => "view.reset_textures",
             Self::TogglePerfOverlay => "view.perf_overlay",
@@ -105,6 +109,7 @@ impl MenuCommand {
             "view.chunk_2d" => Some(Self::Toggle2DView),
             "view.fast_leaves" => Some(Self::ToggleFastLeaves),
             "view.clear_glass" => Some(Self::ToggleClearGlass),
+            "view.old_textures" => Some(Self::ToggleOldTextures),
             "view.rough_graphics" => Some(Self::ToggleRoughGraphics),
             "view.hidden_ores" => Some(Self::ToggleHiddenOres),
             "view.barriers" => Some(Self::ToggleBarriers),
@@ -117,6 +122,7 @@ impl MenuCommand {
             "view.chunk_borders" => Some(Self::ToggleChunkBorders),
             "view.floor_grid" => Some(Self::ToggleFloorGrid),
             "view.black_skybox" => Some(Self::ToggleBlackSkybox),
+            "view.toggle_resource_pack" => Some(Self::ToggleResourcePack),
             "view.load_resource_pack" => Some(Self::LoadResourcePack),
             "view.reset_textures" => Some(Self::ResetDefaultTextures),
             "view.perf_overlay" => Some(Self::TogglePerfOverlay),
@@ -138,6 +144,7 @@ pub struct MenuSyncState {
     pub has_clipboard: bool,
     pub fast_leaves: bool,
     pub clear_glass: bool,
+    pub use_old_textures: bool,
     pub rough_graphics: bool,
     pub show_hidden_ores: bool,
     pub show_barriers: bool,
@@ -151,6 +158,7 @@ pub struct MenuSyncState {
     pub show_floor_grid: bool,
     pub black_skybox: bool,
     pub has_resource_pack: bool,
+    pub resource_pack_enabled: bool,
     pub show_perf: bool,
     pub tracing: bool,
 }
@@ -167,6 +175,7 @@ impl MenuSyncState {
             has_clipboard: !editor.copy_stack.is_empty(),
             fast_leaves: editor.config.fast_leaves,
             clear_glass: editor.config.clear_glass,
+            use_old_textures: editor.effective_use_old_textures(),
             rough_graphics: editor.config.rough_graphics,
             show_hidden_ores: editor.config.show_hidden_ores,
             show_barriers: editor.config.show_barriers,
@@ -180,6 +189,7 @@ impl MenuSyncState {
             show_floor_grid: editor.config.show_floor_grid,
             black_skybox: editor.config.black_skybox,
             has_resource_pack: editor.config.resource_pack_path.is_some(),
+            resource_pack_enabled: editor.config.resource_pack_enabled,
             show_perf: editor.show_profiler_overlay,
             tracing: mcedit_core::profiler::trace_enabled(),
         }
@@ -201,6 +211,7 @@ pub struct NativeMenuBar {
     view_2d_item: CheckMenuItem,
     fast_leaves_item: CheckMenuItem,
     clear_glass_item: CheckMenuItem,
+    old_textures_item: CheckMenuItem,
     rough_graphics_item: CheckMenuItem,
     hidden_ores_item: CheckMenuItem,
     barriers_item: CheckMenuItem,
@@ -213,6 +224,7 @@ pub struct NativeMenuBar {
     chunk_borders_item: CheckMenuItem,
     floor_grid_item: CheckMenuItem,
     black_skybox_item: CheckMenuItem,
+    toggle_pack_item: CheckMenuItem,
     reset_textures_item: MenuItem,
     perf_overlay_item: CheckMenuItem,
     trace_item: CheckMenuItem,
@@ -370,6 +382,13 @@ impl NativeMenuBar {
             config.clear_glass,
             None,
         );
+        let old_textures_item = CheckMenuItem::with_id(
+            MenuCommand::ToggleOldTextures.id(),
+            "Old Textures (1.12.2)",
+            true,
+            config.use_old_textures,
+            None,
+        );
         let rough_graphics_item = CheckMenuItem::with_id(
             MenuCommand::ToggleRoughGraphics.id(),
             "Rough Graphics",
@@ -468,6 +487,13 @@ impl NativeMenuBar {
             false,
             None,
         );
+        let toggle_pack_item = CheckMenuItem::with_id(
+            MenuCommand::ToggleResourcePack.id(),
+            "Enable Texture Pack",
+            config.resource_pack_path.is_some(),
+            config.resource_pack_path.is_some() && config.resource_pack_enabled,
+            None,
+        );
         let load_pack = MenuItem::with_id(
             MenuCommand::LoadResourcePack.id(),
             "Load Resource Pack...",
@@ -488,6 +514,7 @@ impl NativeMenuBar {
                 &PredefinedMenuItem::separator(),
                 &fast_leaves_item,
                 &clear_glass_item,
+                &old_textures_item,
                 &rough_graphics_item,
                 &hidden_ores_item,
                 &barriers_item,
@@ -505,6 +532,7 @@ impl NativeMenuBar {
                 &perf_overlay_item,
                 &trace_item,
                 &PredefinedMenuItem::separator(),
+                &toggle_pack_item,
                 &load_pack,
                 &reset_textures_item,
             ],
@@ -542,6 +570,7 @@ impl NativeMenuBar {
             view_2d_item,
             fast_leaves_item,
             clear_glass_item,
+            old_textures_item,
             rough_graphics_item,
             hidden_ores_item,
             barriers_item,
@@ -554,6 +583,7 @@ impl NativeMenuBar {
             chunk_borders_item,
             floor_grid_item,
             black_skybox_item,
+            toggle_pack_item,
             reset_textures_item,
             perf_overlay_item,
             trace_item,
@@ -576,6 +606,7 @@ impl NativeMenuBar {
         self.view_2d_item.set_checked(state.is_2d);
         self.fast_leaves_item.set_checked(state.fast_leaves);
         self.clear_glass_item.set_checked(state.clear_glass);
+        self.old_textures_item.set_checked(state.use_old_textures);
         self.rough_graphics_item.set_checked(state.rough_graphics);
         self.hidden_ores_item.set_checked(state.show_hidden_ores);
         self.barriers_item.set_checked(state.show_barriers);
@@ -588,6 +619,9 @@ impl NativeMenuBar {
         self.chunk_borders_item.set_checked(state.show_chunk_borders);
         self.floor_grid_item.set_checked(state.show_floor_grid);
         self.black_skybox_item.set_checked(state.black_skybox);
+        self.toggle_pack_item.set_enabled(state.has_resource_pack);
+        self.toggle_pack_item
+            .set_checked(state.has_resource_pack && state.resource_pack_enabled);
         self.reset_textures_item.set_enabled(state.has_resource_pack);
     }
 }
@@ -625,6 +659,7 @@ mod tests {
             MenuCommand::Toggle2DView,
             MenuCommand::ToggleFastLeaves,
             MenuCommand::ToggleClearGlass,
+            MenuCommand::ToggleOldTextures,
             MenuCommand::ToggleRoughGraphics,
             MenuCommand::ToggleHiddenOres,
             MenuCommand::ToggleBarriers,
@@ -637,6 +672,7 @@ mod tests {
             MenuCommand::ToggleChunkBorders,
             MenuCommand::ToggleFloorGrid,
             MenuCommand::ToggleBlackSkybox,
+            MenuCommand::ToggleResourcePack,
             MenuCommand::LoadResourcePack,
             MenuCommand::ResetDefaultTextures,
             MenuCommand::OpenSettings,

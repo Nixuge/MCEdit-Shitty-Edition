@@ -19,7 +19,8 @@ fn print_help() {
            find <world> blocks|signs|entities  Discover blocks, sign text/commands, or entities\n  \
            inspect <world>                Inspect exact blocks, region palettes, 2D Y-slices, or raw NBT\n  \
            raycast <world>                Pick exact world block from camera pose + optional pixel UV\n  \
-           session <world>                Persistent JSONL stdin/stdout session (warm GPU & chunk cache)\n\n\
+           session <world>                Persistent JSONL stdin/stdout session (warm GPU & chunk cache)\n  \
+           assets status|update|clear     Inspect, download/update, or clear cached official Mojang textures\n\n\
          Run `mcedit-cli <command> --help` for full flags. Most commands accept `--json` for structured output.",
         env!("CARGO_PKG_VERSION")
     );
@@ -51,6 +52,7 @@ fn main() {
         "inspect" => queries::run_inspect_cli(rest),
         "raycast" => queries::run_raycast_cli(rest),
         "session" => session::run_session_cli(rest),
+        "assets" => run_assets_cli(rest),
         other => Err(format!(
             "unknown command '{other}' (run `mcedit-cli --help` for usage)"
         )),
@@ -59,6 +61,126 @@ fn main() {
     if let Err(err) = res {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn run_assets_cli(args: &[String]) -> Result<(), String> {
+    let mut sub: Option<&str> = None;
+    let mut old_textures = false;
+    let mut json = false;
+
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mcedit-cli assets <status|update|clear> [options]\n\n\
+                     Subcommands:\n  \
+                       status              Show cached Mojang texture versions & cache directory\n  \
+                       update              Download/update latest official Minecraft textures from Mojang\n  \
+                       clear               Delete cached Mojang texture archives\n\n\
+                     Options:\n  \
+                       --old-textures      Also download official 1.12.2 Old Textures (~10 MB)\n  \
+                       --json              Emit machine-readable JSON output"
+                );
+                return Ok(());
+            }
+            "--old-textures" => old_textures = true,
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(format!("unknown flag '{s}' for assets")),
+            other => {
+                if sub.is_some() {
+                    return Err(format!("unexpected extra argument '{other}'"));
+                }
+                sub = Some(other);
+            }
+        }
+    }
+
+    let dir = mcedit_render::default_mc_assets_dir();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    match sub.unwrap_or("status") {
+        "status" => {
+            let inst = mcedit_render::InstalledMcAssets::load(&dir);
+            let has_modern = inst.has_modern(&dir);
+            let has_old = inst.has_old(&dir);
+            if json {
+                let out = serde_json::json!({
+                    "cache_dir": dir.display().to_string(),
+                    "modern_installed": has_modern,
+                    "modern_version": if has_modern { inst.modern_version } else { None },
+                    "old_1122_installed": has_old,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!("Assets cache: {}", dir.display());
+                println!(
+                    "Modern textures: {}",
+                    if has_modern {
+                        format!("Minecraft {}", inst.modern_version.as_deref().unwrap_or("unknown"))
+                    } else {
+                        "Not downloaded (offline fallback)".to_string()
+                    }
+                );
+                println!(
+                    "Old textures (1.12.2): {}",
+                    if has_old { "Installed" } else { "Not downloaded" }
+                );
+            }
+            Ok(())
+        }
+        "update" => {
+            let mut last_stage = String::new();
+            let mut on_prog = |p: mcedit_render::DownloadProgress| {
+                if !json && p.stage != last_stage {
+                    eprintln!("{}", p.stage);
+                    last_stage = p.stage;
+                }
+            };
+            let mut inst =
+                mcedit_render::download_and_install_modern_assets(&dir, &cancel, &mut on_prog)?;
+            if old_textures {
+                inst = mcedit_render::download_and_install_old_1122_assets(
+                    &dir,
+                    &cancel,
+                    &mut on_prog,
+                )?;
+            }
+            if json {
+                let out = serde_json::json!({
+                    "cache_dir": dir.display().to_string(),
+                    "modern_version": inst.modern_version,
+                    "old_1122_installed": inst.has_old(&dir),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!(
+                    "Installed Minecraft {} textures{}",
+                    inst.modern_version.as_deref().unwrap_or("latest"),
+                    if inst.has_old(&dir) {
+                        " + 1.12.2 Old Textures"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
+        }
+        "clear" => {
+            mcedit_render::clear_mc_assets_cache(&dir)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "cleared": true, "cache_dir": dir.display().to_string() })
+                );
+            } else {
+                println!("Cleared cached Minecraft assets at {}", dir.display());
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown assets subcommand '{other}' (use status, update, or clear)"
+        )),
     }
 }
 
@@ -284,7 +406,9 @@ mod tests {
         build_fixture_world(&dir_b, Some(IVec3::new(10, 65, 10)));
 
         let mut ctx = WorldContext::open(&dir_a).unwrap();
-        let Ok(mut gpu) = HeadlessRenderer::new(320, 240, None, false, &ctx.registry.read()) else {
+        let Ok(mut gpu) =
+            HeadlessRenderer::new(320, 240, None, false, false, false, &mut ctx.registry.write())
+        else {
             // Bare headless environment without any GPU or software rasterizer
             return;
         };

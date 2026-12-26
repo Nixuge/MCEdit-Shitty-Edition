@@ -219,7 +219,7 @@ fn end_to_end_world_editing_workflow() {
         }
     }
     let far_vox = mcedit_core::LodChunkVoxels::from_chunk(&far_chunk, 4, &reg2.read());
-    let atlas = mcedit_render::TextureAtlas::default_atlas();
+    let atlas = mcedit_render::TextureAtlas::fallback_atlas(&reg2.read());
     let palette = atlas.build_lod_colors(&reg2.read());
     let (_, occ) =
         mcedit_render::mesh_lod_voxel_tile(9, 0, &[far_vox], 4, &palette, 0, &reg2.read());

@@ -4,6 +4,7 @@ pub mod camera;
 pub mod compare_mesher;
 pub mod frustum;
 mod gpu_mesh;
+pub mod mc_assets;
 pub mod mesher;
 pub mod overlay;
 pub mod pipeline;
@@ -11,8 +12,15 @@ pub mod raycaster;
 pub mod sign_text;
 
 pub use atlas::{
-    ATLAS_SIZE, DEFAULT_TERRAIN_PNG, GRID_DIM, LodBlockVisual, LodColorTable, TILE_SIZE,
-    TextureAtlas, should_tint_face,
+    ATLAS_SIZE, CLEAR_GLASS_BORDER_TILE, GRID_DIM, LodBlockVisual, LodColorTable,
+    SPECIAL_BLOCK_TILE, TILE_SIZE, TextureAtlas, UNKNOWN_BLOCK_TILE, should_tint_face,
+};
+pub use mc_assets::{
+    DownloadProgress, DynamicJarAtlas, InstalledMcAssets, MOJANG_MANIFEST_URL,
+    OLD_TEXTURES_VERSION, RemoteVersionInfo, build_dynamic_atlas_from_archive,
+    clear_mc_assets_cache, default_mc_assets_dir, download_and_install_modern_assets,
+    download_and_install_old_1122_assets, fetch_manifest_info, map_1122_stem_to_modern,
+    repack_client_jar_to_asset_zip, resolve_uuid_username,
 };
 pub use camera::{CameraController, CameraInputs, ViewMode};
 pub use compare_mesher::{
@@ -124,12 +132,12 @@ mod tests {
     #[test]
     fn lod_color_table_matches_atlas_grass_and_leaves() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::default_atlas();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         let palette = atlas.build_lod_colors(&reg);
 
         let grass = reg.find_by_legacy(2, 0).unwrap();
         let g_top = palette.get(grass).face_colors[Face::Up.index()];
-        // Must match terrain.png grass_top (~147) * Grass tint (0.47, 0.75, 0.35) ~= (69, 110, 51)
+        // Grass top grayscale (~152) * Grass tint (0.47, 0.75, 0.35) ~= (71, 114, 53)
         assert!(g_top[0] >= 55 && g_top[0] <= 85, "g_top={g_top:?}");
         assert!(g_top[1] >= 95 && g_top[1] <= 125, "g_top={g_top:?}");
         assert!(g_top[2] >= 40 && g_top[2] <= 65, "g_top={g_top:?}");
@@ -142,7 +150,7 @@ mod tests {
     #[test]
     fn lod_3d_voxel_preserves_floating_glass_and_bottom_stone() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::default_atlas();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         let palette = atlas.build_lod_colors(&reg);
 
         let stone = reg.find_by_legacy(1, 0).unwrap();
@@ -195,7 +203,7 @@ mod tests {
     #[test]
     fn lod2_preserves_shallow_water_over_seabed() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::default_atlas();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         let palette = atlas.build_lod_colors(&reg);
 
         let sand = reg.find_by_legacy(12, 0).unwrap();
@@ -332,12 +340,21 @@ mod tests {
     }
 
     #[test]
-    fn atlas_loads_embedded_terrain() {
-        let atlas = TextureAtlas::default_atlas();
+    fn atlas_builds_offline_fallback_and_64x64_packed_quads() {
+        let reg = BlockRegistry::with_pre113_defaults();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         assert_eq!(atlas.rgba.width(), ATLAS_SIZE);
         assert_eq!(atlas.rgba.height(), ATLAS_SIZE);
+        assert_eq!(GRID_DIM, 64);
         let uv = TextureAtlas::tile_uv([0, 0]);
         assert!(uv[0] < uv[2] && uv[1] < uv[3]);
+
+        // Verify 64x64 tile coords >= 32 pack cleanly into 8-byte PackedCubeQuad
+        let q = PackedCubeQuad::pack(5, 7, 64, 2, 3, Face::Up, [45, 58], [200, 180, 160, 255], true);
+        assert_eq!(std::mem::size_of::<PackedCubeQuad>(), 8);
+        assert_eq!((q.w1 >> 3) & 0x3F, 45);
+        assert_eq!((q.w1 >> 9) & 0x3F, 58);
+        assert_ne!(q.w1 & 0x8000_0000, 0);
     }
 
     #[test]
@@ -394,7 +411,7 @@ mod tests {
     #[test]
     fn compare_mesher_subchunk_block_offset_aligns_across_chunk_boundaries() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::default_atlas();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         let palette = atlas.build_lod_colors(&reg);
         let stone = reg.find_by_legacy(1, 0).unwrap();
         let dirt = reg.find_by_legacy(3, 0).unwrap();
@@ -616,7 +633,7 @@ mod tests {
     #[test]
     fn compare_lod_voxel_and_overhead_highlight_differences() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::default_atlas();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
         let palette = atlas.build_lod_colors(&reg);
         let stone = reg.find_by_legacy(1, 0).unwrap();
         let dirt = reg.find_by_legacy(3, 0).unwrap();
@@ -794,7 +811,7 @@ mod tests {
     #[test]
     fn clear_glass_atlas_and_mesher_emit_translucent_and_cull_shared_faces() {
         let reg = BlockRegistry::with_pre113_defaults();
-        let atlas = TextureAtlas::load(None, true);
+        let atlas = TextureAtlas::load_offline_fallback(&reg, None, true);
 
         // Regular glass tile [1, 3]: translucent body + subtle corner ticks, NO baked-in tile border
         let center_glass = *atlas.rgba.get_pixel(16 + 8, 48 + 8);
@@ -803,8 +820,12 @@ mod tests {
         assert!(center_glass[3] > 0 && center_glass[3] < 96);
         assert_eq!(edge_glass, center_glass);
         assert!(tick_glass[3] > center_glass[3]);
-        // Border tile [31, 31] is pure white for connected outer border strips
-        assert_eq!(*atlas.rgba.get_pixel(31 * 16, 31 * 16), image::Rgba([255, 255, 255, 255]));
+        // Border tile [63, 63] is pure white for connected outer border strips
+        let [bx, by] = CLEAR_GLASS_BORDER_TILE;
+        assert_eq!(
+            *atlas.rgba.get_pixel(bx as u32 * 16, by as u32 * 16),
+            image::Rgba([255, 255, 255, 255])
+        );
         // All 16 stained glass tiles [0..16, 19] have clean translucent bodies without baked borders
         for col in 0..16u32 {
             let center = *atlas.rgba.get_pixel(col * 16 + 8, 19 * 16 + 8);
@@ -855,7 +876,7 @@ mod tests {
     #[test]
     fn non_cube_blocks_crop_sub_block_uvs_without_stretching() {
         let mut reg = BlockRegistry::with_pre113_defaults();
-        let step = 1.0 / 32.0;
+        let step = 1.0 / (GRID_DIM as f32);
 
         // 1. Bottom stone slab: side faces sample ONLY the bottom half of the tile (dv ~= 0.5 * step)
         let slab = reg.find_by_legacy(44, 0).unwrap();
@@ -933,5 +954,324 @@ mod tests {
             (step_du - step * 0.5).abs() < 0.001 && (step_dv - step * 0.5).abs() < 0.001,
             "stair step side should sample 0.5x0.5 sub-tile UV, got ({step_du}, {step_dv})"
         );
+    }
+
+    #[test]
+    fn modern_blocks_atlas_has_zero_slot_collisions_and_meshes_all_eras() {
+        let reg = BlockRegistry::with_pre113_defaults();
+        let atlas = TextureAtlas::fallback_atlas(&reg);
+
+        // 1. Every MODERN_TILE_SPECS slot must be unique, in-bounds, not colliding with CLEAR_GLASS_BORDER_TILE
+        let mut seen = ahash::AHashSet::new();
+        for spec in mcedit_core::MODERN_TILE_SPECS {
+            assert!(
+                (spec.slot[0] as u32) < GRID_DIM && (spec.slot[1] as u32) < GRID_DIM,
+                "modern slot {:?} out of 64x64 bounds",
+                spec.slot
+            );
+            assert_ne!(spec.slot, crate::atlas::CLEAR_GLASS_BORDER_TILE);
+            assert!(
+                seen.insert(spec.slot),
+                "duplicate modern atlas slot {:?} for '{}'",
+                spec.slot,
+                spec.pack_stem
+            );
+            // Synthesized tile must have at least one non-zero-alpha pixel
+            let x0 = (spec.slot[0] as u32) * 16;
+            let y0 = (spec.slot[1] as u32) * 16;
+            let mut any_opaque = false;
+            for dy in 0..16 {
+                for dx in 0..16 {
+                    if atlas.rgba.get_pixel(x0 + dx, y0 + dy).0[3] > 0 {
+                        any_opaque = true;
+                        break;
+                    }
+                }
+            }
+            assert!(any_opaque, "modern tile '{}' synthesized all-transparent", spec.pack_stem);
+        }
+
+        // 2. Spot-check iconic blocks across every Minecraft era (1.9 through 26.4.1)
+        let checks = [
+            ("minecraft:end_rod", mcedit_core::BlockShape::Rod),
+            ("minecraft:shulker_box", mcedit_core::BlockShape::Cube),
+            ("minecraft:blue_ice", mcedit_core::BlockShape::Cube),
+            ("minecraft:tube_coral_block", mcedit_core::BlockShape::Cube),
+            ("minecraft:barrel", mcedit_core::BlockShape::Cube),
+            ("minecraft:lantern", mcedit_core::BlockShape::Lantern),
+            ("minecraft:campfire", mcedit_core::BlockShape::Campfire),
+            ("minecraft:honey_block", mcedit_core::BlockShape::Cube),
+            ("minecraft:crimson_planks", mcedit_core::BlockShape::Cube),
+            ("minecraft:warped_stairs", mcedit_core::BlockShape::Stairs),
+            ("minecraft:blackstone_wall", mcedit_core::BlockShape::Wall),
+            ("minecraft:netherite_block", mcedit_core::BlockShape::Cube),
+            ("minecraft:chain", mcedit_core::BlockShape::Chain),
+            ("minecraft:iron_chain", mcedit_core::BlockShape::Chain),
+            ("minecraft:copper_chain", mcedit_core::BlockShape::Chain),
+            ("minecraft:oxidized_copper_lantern", mcedit_core::BlockShape::Lantern),
+            ("minecraft:oak_shelf", mcedit_core::BlockShape::Cube),
+            ("minecraft:poplar_planks", mcedit_core::BlockShape::Cube),
+            ("minecraft:red_poplar_leaves", mcedit_core::BlockShape::Leaves),
+            ("minecraft:cinnabar_brick_stairs", mcedit_core::BlockShape::Stairs),
+            ("minecraft:sulfur_wall", mcedit_core::BlockShape::Wall),
+            ("minecraft:snow_brick_slab", mcedit_core::BlockShape::Slab),
+            ("minecraft:red_wool_stairs", mcedit_core::BlockShape::Stairs),
+            ("minecraft:cyan_concrete_slab", mcedit_core::BlockShape::Slab),
+            ("minecraft:deepslate_diamond_ore", mcedit_core::BlockShape::Cube),
+            ("minecraft:oxidized_cut_copper_slab", mcedit_core::BlockShape::Slab),
+            ("minecraft:amethyst_block", mcedit_core::BlockShape::Cube),
+            ("minecraft:white_candle", mcedit_core::BlockShape::Candle),
+            ("minecraft:sculk_catalyst", mcedit_core::BlockShape::Cube),
+            ("minecraft:mud_brick_wall", mcedit_core::BlockShape::Wall),
+            ("minecraft:cherry_leaves", mcedit_core::BlockShape::Leaves),
+            ("minecraft:bamboo_mosaic_stairs", mcedit_core::BlockShape::Stairs),
+            ("minecraft:waxed_weathered_copper_grate", mcedit_core::BlockShape::Cube),
+            ("minecraft:trial_spawner", mcedit_core::BlockShape::Cube),
+            ("minecraft:pale_oak_planks", mcedit_core::BlockShape::Cube),
+            ("minecraft:creaking_heart", mcedit_core::BlockShape::Cube),
+            ("minecraft:resin_brick_stairs", mcedit_core::BlockShape::Stairs),
+            ("minecraft:dried_ghast", mcedit_core::BlockShape::Cake),
+        ];
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        for (i, &(name, expected_shape)) in checks.iter().enumerate() {
+            let id = reg
+                .find_by_name(name)
+                .unwrap_or_else(|| panic!("modern block '{name}' not registered"));
+            let meta = reg.get_meta(id);
+            assert_eq!(meta.shape, expected_shape, "wrong shape for '{name}'");
+            assert_ne!(meta.face_tiles[0], [0, 21], "'{name}' fell back to missing tile");
+            chunk.set_block(i % 16, 64 + (i / 16) as i32 * 2, 4, id);
+        }
+        let snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let mesh = mesh_chunk_full(&snap, &reg, MeshOptions::default());
+        assert!(!mesh.is_empty());
+    }
+
+    #[test]
+    fn legacy_1122_stem_and_block_name_mappings() {
+        assert_eq!(map_1122_stem_to_modern("planks_oak"), vec!["oak_planks"]);
+        assert_eq!(map_1122_stem_to_modern("log_big_oak_top"), vec!["dark_oak_log_top"]);
+        assert_eq!(map_1122_stem_to_modern("wool_colored_silver"), vec!["light_gray_wool"]);
+        assert_eq!(map_1122_stem_to_modern("grass_top"), vec!["grass_block_top"]);
+        assert_eq!(map_1122_stem_to_modern("door_wood_upper"), vec!["oak_door_top"]);
+
+        let red_wool = mcedit_core::BlockState::new("minecraft:wool").with_prop("color", "red");
+        assert_eq!(mcedit_core::canonical_modern_block_name(&red_wool, Some(14)), "red_wool");
+        let granite = mcedit_core::BlockState::new("minecraft:stone").with_prop("variant", "smooth_granite");
+        assert_eq!(mcedit_core::canonical_modern_block_name(&granite, Some(2)), "polished_granite");
+    }
+
+    #[test]
+    fn dynamic_jar_atlas_resolves_all_26_4_1_blocks_when_jar_present() {
+        let jar_path = std::path::Path::new(
+            "/Users/nixuge/.gemini/antigravity-cli/brain/c7f4d7c8-9c5b-4ac6-9d2f-2d2af4613ecc/scratch/client.jar",
+        );
+        if !jar_path.is_file() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("mcedit_jar_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let repacked = tmp.join("modern-26.4.1.zip");
+        let copied = repack_client_jar_to_asset_zip(jar_path, &repacked, false).unwrap();
+        assert!(copied > 4000, "expected >4000 asset files, got {copied}");
+
+        let manifest = InstalledMcAssets {
+            modern_version: Some("26.4.1".into()),
+            modern_archive: Some("modern-26.4.1.zip".into()),
+            has_old_1122: false,
+            old_archive: None,
+        };
+        manifest.save(&tmp).unwrap();
+
+        let mut reg = BlockRegistry::with_pre113_defaults();
+        let atlas = TextureAtlas::load_with_mc_assets(&mut reg, &tmp, false, None, true, false);
+        assert_eq!(atlas.source_version.as_deref(), Some("26.4.1"));
+        assert!(!atlas.using_old_textures);
+
+        // Verify ALL 1,310 non-air blocks from 26.4.1 (INCLUDING all 14 heads/skulls!)
+        // resolve cleanly to real non-missing Mojang textures (neither Unknown `[0,21]` nor Special `[1,21]`).
+        let jar_file = std::fs::File::open(jar_path).unwrap();
+        let mut zf = zip::ZipArchive::new(jar_file).unwrap();
+        let mut checked = 0usize;
+        for i in 0..zf.len() {
+            let entry = zf.by_index(i).unwrap();
+            if let Some(slug) = entry
+                .name()
+                .strip_prefix("assets/minecraft/blockstates/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if matches!(slug, "air" | "cave_air" | "void_air" | "light") {
+                    continue;
+                }
+                let full = format!("minecraft:{slug}");
+                let id = reg
+                    .find_by_name(&full)
+                    .unwrap_or_else(|| panic!("26.4.1 block '{full}' missing from registry"));
+                let meta = reg.get_meta(id);
+                assert_ne!(
+                    meta.face_tiles[0],
+                    UNKNOWN_BLOCK_TILE,
+                    "26.4.1 block '{full}' resolved to unknown '?' tile!"
+                );
+                assert_ne!(
+                    meta.face_tiles[0],
+                    SPECIAL_BLOCK_TILE,
+                    "26.4.1 block '{full}' resolved to fallback special tile!"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 1309, "expected >= 1309 non-air 26.4.1 blocks, checked {checked}");
+
+        // Verify Unknown [0,21] and Special [1,21] tiles are visibly distinct
+        assert_ne!(
+            *atlas.rgba.get_pixel(8, 21 * 16 + 8),
+            *atlas.rgba.get_pixel(16 + 8, 21 * 16 + 8)
+        );
+        // Verify player_head uses real Steve entity texture (NOT soul_sand!) and BlockShape::Head
+        let phead = reg.find_by_name("minecraft:player_head").unwrap();
+        let soul = reg.find_by_name("minecraft:soul_sand").unwrap();
+        assert_eq!(reg.get_meta(phead).shape, mcedit_core::BlockShape::Head);
+        assert_ne!(reg.get_meta(phead).face_tiles[Face::North.index()], reg.get_meta(soul).face_tiles[0]);
+
+        // Verify legacy pre-1.13 red wool & grass also received dynamic Mojang tiles
+        let legacy_red_wool = reg.find_by_legacy(35, 14).unwrap();
+        let modern_red_wool = reg.find_by_name("minecraft:red_wool").unwrap();
+        assert_eq!(
+            reg.get_meta(legacy_red_wool).face_tiles,
+            reg.get_meta(modern_red_wool).face_tiles
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn barrier_style_toggle_and_custom_models_mesh_cleanly() {
+        let mut reg = BlockRegistry::with_pre113_defaults();
+        let barrier = reg.find_by_name("minecraft:barrier").unwrap();
+        let bmeta = reg.get_meta(barrier);
+        assert!(bmeta.is_barrier);
+        assert!(!bmeta.is_glass, "barrier must not be treated as clear glass");
+
+        // 1. Original barrier style (even with clear_glass=true): renders in alpha_cutout, NOT translucent
+        let mut b_chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        b_chunk.set_block(4, 64, 4, barrier);
+        b_chunk.set_block(5, 64, 4, barrier);
+        let b_snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(b_chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let orig_mesh = mesh_chunk_full(
+            &b_snap,
+            &reg,
+            MeshOptions {
+                clear_glass: true,
+                barrier_glass_style: false,
+                ..Default::default()
+            },
+        );
+        assert!(!orig_mesh.packed_cutout.is_empty());
+        assert!(orig_mesh.packed_translucent.is_empty());
+
+        // 2. Glass-like barrier style: translucent body + connected red outer borders
+        let glass_mesh = mesh_chunk_full(
+            &b_snap,
+            &reg,
+            MeshOptions {
+                clear_glass: false,
+                barrier_glass_style: true,
+                ..Default::default()
+            },
+        );
+        assert!(glass_mesh.packed_cutout.is_empty());
+        assert_eq!(glass_mesh.packed_translucent.len(), 6);
+        assert!(!glass_mesh.translucent.is_empty());
+
+        // 3. Custom pixel-UV models: lantern, iron_chain, standing/wall banner, standing/wall head
+        let lantern = reg.intern(
+            mcedit_core::BlockState::new("minecraft:lantern").with_prop("hanging", "true"),
+        );
+        let chain = reg.intern(
+            mcedit_core::BlockState::new("minecraft:iron_chain").with_prop("axis", "x"),
+        );
+        let s_banner = reg.intern(
+            mcedit_core::BlockState::new("minecraft:red_banner").with_prop("rotation", "4"),
+        );
+        let w_banner = reg.intern(
+            mcedit_core::BlockState::new("minecraft:blue_wall_banner").with_prop("facing", "east"),
+        );
+        let p_head = reg.intern(
+            mcedit_core::BlockState::new("minecraft:player_head").with_prop("rotation", "2"),
+        );
+        let pw_head = reg.intern(
+            mcedit_core::BlockState::new("minecraft:player_wall_head").with_prop("facing", "north"),
+        );
+        assert_eq!(reg.get_meta(s_banner).shape, mcedit_core::BlockShape::StandingBanner);
+        assert_eq!(reg.get_meta(w_banner).shape, mcedit_core::BlockShape::WallBanner);
+        assert_eq!(reg.get_meta(p_head).shape, mcedit_core::BlockShape::Head);
+        assert_eq!(reg.get_meta(pw_head).shape, mcedit_core::BlockShape::WallHead);
+
+        // Verify lantern body+cap emit into `opaque` (never alpha-discarded on mip edges!)
+        // while its crossed chain loop emits into `alpha_cutout`.
+        {
+            let mut ch = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+            ch.set_block(4, 64, 4, lantern);
+            let snap = ChunkNeighborSnapshot {
+                center: std::sync::Arc::new(ch),
+                east: None,
+                west: None,
+                south: None,
+                north: None,
+            };
+            let m = mesh_chunk_full(&snap, &reg, MeshOptions::default());
+            assert_eq!(m.opaque.quad_count(), 12, "lantern body(6) + cap(6) must be opaque");
+            assert_eq!(m.alpha_cutout.quad_count(), 2, "lantern chain loop(2) must be alpha_cutout");
+        }
+
+        for (name, id) in [
+            ("lantern", lantern),
+            ("iron_chain", chain),
+            ("red_banner", s_banner),
+            ("blue_wall_banner", w_banner),
+            ("player_head", p_head),
+            ("player_wall_head", pw_head),
+        ] {
+            let mut ch = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+            ch.set_block(4, 64, 4, id);
+            let snap = ChunkNeighborSnapshot {
+                center: std::sync::Arc::new(ch),
+                east: None,
+                west: None,
+                south: None,
+                north: None,
+            };
+            let m = mesh_chunk_full(&snap, &reg, MeshOptions::default());
+            let verts = if !m.alpha_cutout.is_empty() {
+                &m.alpha_cutout.vertices
+            } else {
+                &m.opaque.vertices
+            };
+            assert!(
+                !verts.is_empty(),
+                "custom model '{name}' must emit non-empty geometry"
+            );
+            for v in verts {
+                assert!(
+                    v.uv[0] >= 0.0 && v.uv[0] <= 1.0 && v.uv[1] >= 0.0 && v.uv[1] <= 1.0,
+                    "custom model '{name}' emitted out-of-range UV {:?}",
+                    v.uv
+                );
+            }
+        }
     }
 }

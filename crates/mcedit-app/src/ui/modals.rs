@@ -1,4 +1,6 @@
+use crate::config::ExternalOpenConfirm;
 use crate::editor::{EditorState, relight_dirty_chunks};
+use crate::external_api::ExternalOpenKind;
 use crate::ui::native_menu::MenuCommand;
 use mcedit_render::WorldRenderer;
 
@@ -261,5 +263,146 @@ pub fn draw_invalid_world_modal(
         editor.open_folder_in_browser(prompt.browse_dir, renderer);
     } else if keep && !close_now {
         editor.invalid_world_prompt = Some(prompt);
+    }
+}
+
+pub fn draw_external_open_modal(
+    ctx: &egui::Context,
+    editor: &mut EditorState,
+    renderer: &mut WorldRenderer,
+) {
+    let Some(mut pending) = editor.pending_external_open.take() else {
+        return;
+    };
+    let has_unsaved = editor
+        .world
+        .as_ref()
+        .is_some_and(|w| w.has_unsaved_changes());
+    let mut keep = true;
+    let mut approve = false;
+    let mut cancel = false;
+
+    egui::Window::new("External Open Request")
+        .open(&mut keep)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(470.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new("Are you sure you want to open this?")
+                    .strong()
+                    .size(15.0),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("An external application requested MCEdit to open:")
+                    .color(egui::Color32::from_rgb(185, 192, 206)),
+            );
+            ui.add_space(6.0);
+
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(22, 26, 34, 220))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 98)))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(430.0);
+                    match &pending.request.kind {
+                        ExternalOpenKind::OpenWorld { path } => {
+                            ui.strong("Action: Open World");
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(path.display().to_string())
+                                    .font(egui::FontId::monospace(11.5))
+                                    .color(egui::Color32::from_rgb(235, 240, 248)),
+                            );
+                        }
+                        ExternalOpenKind::CompareWorlds {
+                            world_a,
+                            world_b,
+                            offset,
+                        } => {
+                            ui.strong("Action: Compare Two Worlds");
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!("World A: {}", world_a.display()))
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(egui::Color32::from_rgb(235, 240, 248)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("World B: {}", world_b.display()))
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(egui::Color32::from_rgb(235, 240, 248)),
+                            );
+                            if let Some([ox, oy, oz]) = offset {
+                                ui.label(
+                                    egui::RichText::new(format!("Block Offset: ({ox}, {oy}, {oz})"))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(160, 195, 235)),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(dim) = pending.request.dimension {
+                        ui.label(
+                            egui::RichText::new(format!("Dimension: {}", dim.display_name()))
+                                .small()
+                                .color(egui::Color32::from_rgb(160, 195, 235)),
+                        );
+                    }
+                    if let Some([x, y, z]) = pending.request.pos {
+                        ui.label(
+                            egui::RichText::new(format!("Camera Position: ({x:.1}, {y:.1}, {z:.1})"))
+                                .small()
+                                .color(egui::Color32::from_rgb(160, 195, 235)),
+                        );
+                    }
+                });
+
+            if has_unsaved {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Warning: Your currently open world has unsaved edits that will be discarded!",
+                    )
+                    .strong()
+                    .color(egui::Color32::from_rgb(245, 165, 75)),
+                );
+            }
+
+            if editor.config.external_open_confirm == ExternalOpenConfirm::AlwaysAsk && !has_unsaved
+            {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut pending.remember_auto_open,
+                    "Auto-open future external requests without asking (Settings > External API)",
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let open_lbl = if has_unsaved {
+                    "Discard Edits & Open"
+                } else {
+                    "Open"
+                };
+                if ui.button(open_lbl).clicked() {
+                    approve = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if approve {
+        if pending.remember_auto_open {
+            editor.config.external_open_confirm = ExternalOpenConfirm::AutoOpen;
+            editor.config.save();
+        }
+        editor.execute_external_open(&pending.request, renderer);
+    } else if keep && !cancel {
+        editor.pending_external_open = Some(pending);
     }
 }

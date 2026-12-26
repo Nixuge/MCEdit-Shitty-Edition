@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, InvalidWorldBehavior};
+use crate::external_api::{ExternalOpenKind, ExternalOpenRequest};
 use crate::jobs::{JobManager, JobOutcome};
 use crate::streaming::{ChunkStreamer, StreamContext};
 use crate::tools::ToolId;
@@ -14,7 +15,11 @@ use crate::tools::select::SelectionState;
 use crate::tools::teleport::TeleportToolState;
 use crate::ui::block_picker::BlockPickerModal;
 use crate::ui::create_world::CreateWorldDraft;
+use crate::ui::player_properties::PlayerPropertiesDraft;
+use crate::ui::settings_dialog::SettingsTab;
+use crate::ui::setup_screen::{AssetDownloadTask, AssetTaskOutcome};
 use crate::ui::world_info::WorldInfoDraft;
+use crate::uuid_resolver::UuidNameResolver;
 use ahash::{AHashMap, AHashSet};
 use glam::{IVec3, Vec3};
 use mcedit_core::{
@@ -25,8 +30,9 @@ use mcedit_core::{
 use mcedit_formats::FormatRegistry;
 use mcedit_plugins::PluginRegistry;
 use mcedit_render::{
-    CameraController, LodColorTable, OverlayMeshBuilder, RaycastHit, TextureAtlas, ViewMode,
-    WorldRenderer, mesh_volume_preview, raycast_or_air, raycast_world_with_lod,
+    CameraController, InstalledMcAssets, LodColorTable, OverlayMeshBuilder, RaycastHit,
+    TextureAtlas, ViewMode, WorldRenderer, clear_mc_assets_cache, default_mc_assets_dir,
+    mesh_volume_preview, raycast_or_air, raycast_world_with_lod,
 };
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
@@ -83,6 +89,11 @@ pub struct InvalidWorldPrompt {
     pub error: String,
 }
 
+pub struct PendingExternalOpen {
+    pub request: ExternalOpenRequest,
+    pub remember_auto_open: bool,
+}
+
 pub struct EditorState {
     pub config: AppConfig,
     pub registry: Arc<RwLock<BlockRegistry>>,
@@ -114,18 +125,31 @@ pub struct EditorState {
     pub jobs: JobManager,
     pub block_picker: Option<BlockPickerModal>,
     pub world_info: Option<WorldInfoDraft>,
+    pub player_props: Option<PlayerPropertiesDraft>,
     pub create_world: Option<CreateWorldDraft>,
+    pub uuid_resolver: UuidNameResolver,
     pub analysis_modal: Option<AnalysisModal>,
     pub file_menu_open: bool,
     pub show_profiler_overlay: bool,
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub rebinding_action: Option<crate::config::KeyAction>,
     pub confirm_quit_open: bool,
     pub invalid_world_prompt: Option<InvalidWorldPrompt>,
+    pub pending_external_open: Option<PendingExternalOpen>,
+    pub external_api_status: Option<String>,
     pub should_exit: bool,
 
     pub status_toast: Option<(String, Instant)>,
-    pub pending_atlas_reload: Option<Option<PathBuf>>,
+    pub pending_atlas_reload: bool,
+    pub mc_assets: InstalledMcAssets,
+    pub show_asset_setup: bool,
+    pub setup_also_old_1122: bool,
+    pub asset_task: Option<AssetDownloadTask>,
+    pub latest_remote_version: Option<String>,
+    pub asset_error: Option<String>,
+    pub atlas_generation: u64,
+    pub loaded_old_textures: bool,
     pub preview_dirty: bool,
 
     streamer: ChunkStreamer,
@@ -149,10 +173,24 @@ pub struct EditorState {
 impl EditorState {
     pub fn new(config: AppConfig) -> Self {
         mcedit_core::set_hide_barriers(!config.show_barriers);
+        let assets_dir = default_mc_assets_dir();
+        let mc_assets = InstalledMcAssets::load(&assets_dir);
+        let show_asset_setup = !mc_assets.has_modern(&assets_dir) && !config.skipped_asset_setup;
         let registry = Arc::new(RwLock::new(BlockRegistry::with_pre113_defaults()));
+        let init_old = !config.auto_old_textures && config.use_old_textures;
+        let init_pack = config
+            .resource_pack_enabled
+            .then_some(config.resource_pack_path.as_deref())
+            .flatten();
         let lod_colors = {
-            let atlas = TextureAtlas::load(config.resource_pack_path.as_deref(), config.clear_glass);
-            let reg = registry.read();
+            let mut reg = registry.write();
+            let atlas = TextureAtlas::load_from_default_cache(
+                &mut reg,
+                init_old,
+                init_pack,
+                config.clear_glass,
+                config.barrier_glass_style,
+            );
             Arc::new(atlas.build_lod_colors(&reg))
         };
         let browser_dir = config.resolve_browser_dir();
@@ -195,18 +233,31 @@ impl EditorState {
             jobs: JobManager::default(),
             block_picker: None,
             world_info: None,
+            player_props: None,
             create_world: None,
+            uuid_resolver: UuidNameResolver::load(),
             analysis_modal: None,
             file_menu_open: false,
             show_profiler_overlay: false,
             settings_open: false,
+            settings_tab: SettingsTab::Graphics,
             rebinding_action: None,
             confirm_quit_open: false,
             invalid_world_prompt: None,
+            pending_external_open: None,
+            external_api_status: None,
             should_exit: false,
             status_toast: None,
-            // Startup GPU init already loads `config.resource_pack_path` directly; don't reload on Frame 1.
-            pending_atlas_reload: None,
+            // Startup GPU init already loads the active atlas directly; don't reload on Frame 1.
+            pending_atlas_reload: false,
+            mc_assets,
+            show_asset_setup,
+            setup_also_old_1122: false,
+            asset_task: None,
+            latest_remote_version: None,
+            asset_error: None,
+            atlas_generation: 0,
+            loaded_old_textures: init_old,
             preview_dirty: true,
             streamer: ChunkStreamer::new(),
             last_dim: None,
@@ -255,6 +306,239 @@ impl EditorState {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    /// Returns whether 1.12.2 Old Textures should currently be active:
+    /// when `auto_old_textures` is enabled, automatically uses 1.12.2 textures for pre-1.13
+    /// (`<= 1.12.2`, `DataVersion < 1451` or missing) worlds and modern textures for `>= 1.13` worlds.
+    pub fn effective_use_old_textures(&self) -> bool {
+        if self.config.auto_old_textures {
+            self.world
+                .as_ref()
+                .is_some_and(|w| w.metadata.data_version.is_none_or(|dv| dv < 1451))
+        } else {
+            self.config.use_old_textures
+        }
+    }
+
+    /// Returns the active custom resource pack path if one is configured AND enabled.
+    pub fn effective_resource_pack(&self) -> Option<&Path> {
+        if self.config.resource_pack_enabled {
+            self.config.resource_pack_path.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn request_atlas_reload(&mut self) {
+        self.pending_atlas_reload = true;
+    }
+
+    /// Loads the active `TextureAtlas` from the shared Mojang assets cache + optional custom pack,
+    /// updating `BlockRegistry` dynamic tiles in-place and refreshing `lod_colors`.
+    pub fn load_active_atlas(&mut self) -> TextureAtlas {
+        let use_old = self.effective_use_old_textures();
+        let pack_path = self.effective_resource_pack().map(Path::to_path_buf);
+        let mut reg = self.registry.write();
+        let atlas = TextureAtlas::load_from_default_cache(
+            &mut reg,
+            use_old,
+            pack_path.as_deref(),
+            self.config.clear_glass,
+            self.config.barrier_glass_style,
+        );
+        self.lod_colors = Arc::new(atlas.build_lod_colors(&reg));
+        self.loaded_old_textures = use_old;
+        self.atlas_generation = self.atlas_generation.wrapping_add(1);
+        atlas
+    }
+
+    /// Toggles automatic Old Textures selection based on the loaded world's Minecraft version.
+    pub fn set_auto_old_textures(&mut self, enable: bool) {
+        self.config.auto_old_textures = enable;
+        self.config.save();
+        if enable {
+            let dir = default_mc_assets_dir();
+            if self.mc_assets.has_modern(&dir)
+                && !self.mc_assets.has_old(&dir)
+                && self.asset_task.is_none()
+            {
+                self.asset_error = None;
+                self.asset_task = Some(AssetDownloadTask::spawn_download_old_1122(false));
+                self.set_toast("Downloading Old Textures (1.12.2) for Auto mode...");
+                return;
+            }
+        }
+        if self.effective_use_old_textures() != self.loaded_old_textures {
+            self.pending_atlas_reload = true;
+        }
+    }
+
+    /// Synchronizes the loaded texture atlas when opening or closing a world under Auto Old Textures.
+    pub fn sync_auto_old_textures_for_world(&mut self) {
+        if !self.config.auto_old_textures {
+            return;
+        }
+        let want_old = self.effective_use_old_textures();
+        if want_old {
+            let dir = default_mc_assets_dir();
+            if self.mc_assets.has_modern(&dir)
+                && !self.mc_assets.has_old(&dir)
+                && self.asset_task.is_none()
+            {
+                self.asset_error = None;
+                self.asset_task = Some(AssetDownloadTask::spawn_download_old_1122(false));
+                self.set_toast("Auto Old Textures: downloading 1.12.2 assets...");
+                return;
+            }
+        }
+        if want_old != self.loaded_old_textures {
+            self.pending_atlas_reload = true;
+        }
+    }
+
+    /// Toggles 1.12.2 Old Textures: hot-swaps immediately if already cached, or downloads 1.12.2 first.
+    pub fn set_use_old_textures(&mut self, enable: bool) {
+        if enable {
+            let dir = default_mc_assets_dir();
+            if !self.mc_assets.has_modern(&dir) {
+                self.config.use_old_textures = true;
+                self.config.save();
+                if self.asset_task.is_none() {
+                    self.asset_error = None;
+                    self.asset_task = Some(AssetDownloadTask::spawn_download_modern(true));
+                    self.set_toast("Downloading Minecraft & 1.12.2 Old Textures...");
+                }
+                return;
+            }
+            if !self.mc_assets.has_old(&dir) {
+                if self.asset_task.is_none() {
+                    self.asset_error = None;
+                    self.asset_task = Some(AssetDownloadTask::spawn_download_old_1122(true));
+                    self.set_toast("Downloading Old Textures (1.12.2)...");
+                }
+                return;
+            }
+        }
+        self.config.use_old_textures = enable;
+        self.config.save();
+        self.pending_atlas_reload = true;
+    }
+
+    /// Loads a dragged-and-dropped `.zip` archive or folder as the active custom texture pack.
+    pub fn load_resource_pack_from_drop(&mut self, path: PathBuf) {
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if !path.is_dir() && !is_zip {
+            self.set_toast("Drop a texture pack (.zip file or unpacked folder) to load it.");
+            return;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Texture Pack")
+            .to_string();
+        self.config.resource_pack_path = Some(path);
+        self.config.resource_pack_enabled = true;
+        self.config.save();
+        self.pending_atlas_reload = true;
+        self.set_toast(format!("Loaded texture pack: {name}"));
+    }
+
+    /// Toggles the configured custom texture pack on or off without removing its path.
+    pub fn toggle_resource_pack_enabled(&mut self) {
+        let Some(path) = &self.config.resource_pack_path else {
+            self.set_toast("No texture pack loaded (configure one in Settings > Textures)");
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Texture Pack")
+            .to_string();
+        self.config.resource_pack_enabled = !self.config.resource_pack_enabled;
+        self.config.save();
+        self.pending_atlas_reload = true;
+        if self.config.resource_pack_enabled {
+            self.set_toast(format!("Texture pack enabled: {name}"));
+        } else {
+            self.set_toast(format!("Texture pack disabled: {name}"));
+        }
+    }
+
+    /// Deletes cached Mojang asset archives and resets the atlas back to offline fallback colors.
+    pub fn clear_cached_mc_assets(&mut self) {
+        let dir = default_mc_assets_dir();
+        match clear_mc_assets_cache(&dir) {
+            Ok(()) => {
+                self.mc_assets = InstalledMcAssets::default();
+                self.latest_remote_version = None;
+                self.asset_error = None;
+                self.pending_atlas_reload = true;
+                self.set_toast("Cleared cached Minecraft textures (using offline fallback)");
+            }
+            Err(e) => {
+                self.asset_error = Some(e);
+            }
+        }
+    }
+
+    /// Polls any active background Mojang asset download or update check.
+    pub fn poll_asset_task(&mut self) {
+        let outcome = match &self.asset_task {
+            Some(t) => t.take_result(),
+            None => None,
+        };
+        let Some(res) = outcome else {
+            return;
+        };
+        self.asset_task = None;
+        match res {
+            Ok(AssetTaskOutcome::Installed {
+                installed,
+                auto_enable_old,
+            }) => {
+                let ver = installed
+                    .modern_version
+                    .clone()
+                    .unwrap_or_else(|| "1.12.2".to_string());
+                self.mc_assets = installed;
+                self.asset_error = None;
+                self.show_asset_setup = false;
+                self.config.skipped_asset_setup = false;
+                if auto_enable_old && !self.config.auto_old_textures {
+                    self.config.use_old_textures = true;
+                }
+                self.config.save();
+                self.pending_atlas_reload = true;
+                if auto_enable_old {
+                    self.set_toast("Installed & enabled Old Textures (1.12.2)!");
+                } else {
+                    self.set_toast(format!("Installed Minecraft {ver} textures!"));
+                }
+            }
+            Ok(AssetTaskOutcome::UpdateCheck { latest_release }) => {
+                self.asset_error = None;
+                let up_to_date =
+                    self.mc_assets.modern_version.as_deref() == Some(latest_release.as_str());
+                self.latest_remote_version = Some(latest_release.clone());
+                if up_to_date {
+                    self.set_toast(format!("Textures are up to date (Minecraft {latest_release})"));
+                } else {
+                    self.set_toast(format!("Update available: Minecraft {latest_release}"));
+                }
+            }
+            Err(e) => {
+                if e == "Download cancelled" {
+                    self.set_toast("Asset download cancelled");
+                } else {
+                    self.asset_error = Some(e.clone());
+                    self.set_toast(format!("Asset download failed: {e}"));
+                }
+            }
+        }
+    }
+
     /// Starts a Chrome Trace / Perfetto recording, or stops it and saves it to the traces dir.
     pub fn toggle_trace(&mut self) {
         use mcedit_core::profiler;
@@ -272,11 +556,6 @@ impl EditorState {
             profiler::trace_start();
             self.set_toast("Trace recording started (F4 to stop & save)");
         }
-    }
-
-    pub fn update_lod_colors_from_atlas(&mut self, atlas: &TextureAtlas) {
-        let reg = self.registry.read();
-        self.lod_colors = Arc::new(atlas.build_lod_colors(&reg));
     }
 
     pub fn adjust_camera_speed(&mut self, factor: f32) {
@@ -466,6 +745,51 @@ impl EditorState {
         self.open_world_internal(path, renderer);
     }
 
+    /// Executes an already-validated and user-approved external open or compare request.
+    pub fn execute_external_open(
+        &mut self,
+        req: &ExternalOpenRequest,
+        renderer: &mut WorldRenderer,
+    ) {
+        match &req.kind {
+            ExternalOpenKind::OpenWorld { path } => {
+                self.open_world(path, renderer);
+            }
+            ExternalOpenKind::CompareWorlds {
+                world_a,
+                world_b,
+                offset,
+            } => {
+                self.open_world(world_a, renderer);
+                if self.world.is_some() {
+                    if let Some(off) = offset {
+                        self.compare.config.block_offset = *off;
+                    }
+                    self.open_compare_world(world_b, renderer);
+                    self.active_tool = ToolId::Compare;
+                    self.left_panel_open = true;
+                }
+            }
+        }
+        if let Some(dim) = req.dimension
+            && self
+                .world
+                .as_ref()
+                .is_some_and(|w| w.dimensions.contains(&dim))
+        {
+            self.switch_dimension(dim, renderer);
+        }
+        if let Some(pos) = req.pos {
+            self.teleport_camera_to(Vec3::from_array(pos));
+        }
+        if let Some(yaw) = req.yaw_deg {
+            self.camera.yaw_deg = yaw;
+        }
+        if let Some(pitch) = req.pitch_deg {
+            self.camera.pitch_deg = pitch;
+        }
+    }
+
     /// Opens a world that was selected from a browsed folder, enabling quick cycling across
     /// all worlds in that folder via `PrevWorldInFolder` / `NextWorldInFolder` keybinds.
     pub fn open_world_from_folder(
@@ -624,6 +948,7 @@ impl EditorState {
         self.clone.active_volume = None;
         self.clone.placement_origin = None;
         self.world_info = None;
+        self.player_props = None;
         self.analysis_modal = None;
         self.hover_hit = None;
         self.chunk.confirm_prune = false;
@@ -631,8 +956,30 @@ impl EditorState {
         self.last_dim = Some(world.active_dim);
         self.has_loaded_world_in_session = true;
         self.world = Some(world);
+        self.sync_player_names_from_uuids();
+        self.sync_auto_old_textures_for_world();
         self.invalidate_all_meshes(renderer);
         self.set_toast("World opened.");
+    }
+
+    /// Applies cached UUID→username mappings and, if enabled in Settings, spawns background
+    /// Mojang API lookups for any uncached player UUIDs in the open world.
+    pub fn sync_player_names_from_uuids(&mut self) {
+        let Some(w) = &mut self.world else {
+            return;
+        };
+        if self.config.resolve_player_names {
+            self.uuid_resolver.resolve_players(&mut w.players);
+        } else {
+            // Still apply any names already cached locally (zero network calls)
+            self.uuid_resolver.apply_cached_to_players(&mut w.players);
+        }
+    }
+
+    pub fn poll_uuid_resolver(&mut self) {
+        if let Some(w) = &mut self.world {
+            self.uuid_resolver.poll_and_apply(&mut w.players);
+        }
     }
 
     pub fn close_world(&mut self, renderer: &mut WorldRenderer) {
@@ -647,9 +994,11 @@ impl EditorState {
         self.nbt = NbtExplorerState::default();
         self.teleport = TeleportToolState::default();
         self.world_info = None;
+        self.player_props = None;
         self.analysis_modal = None;
         self.hover_hit = None;
         self.chunk.confirm_prune = false;
+        self.sync_auto_old_textures_for_world();
         self.invalidate_all_meshes(renderer);
     }
 
@@ -1586,8 +1935,8 @@ impl EditorState {
     }
 
     /// Lazily loads 1.17+ separate `entities/r.<x>.<z>.mca` entities for loaded chunks
-    /// within +/- 4 chunks of the camera, budgeted to at most 8 disk loads per frame so
-    /// fast camera flight never stalls UI rendering.
+    /// within the configured entity label radius around the camera, budgeted to at most
+    /// 8 disk loads per frame so fast camera flight never stalls UI rendering.
     pub fn ensure_nearby_separate_entities(&mut self) {
         if (!self.config.show_entities && !self.config.show_entity_labels) || self.jobs.is_busy() {
             return;
@@ -1597,17 +1946,24 @@ impl EditorState {
             return;
         };
         let dim = world.active_dim;
+        let scan_r = if self.config.show_entity_labels {
+            ((self.config.entity_label_distance.clamp(8.0, 256.0) / 16.0).ceil() as i32)
+                .clamp(4, 16)
+        } else {
+            4
+        };
+        let retain_r = (scan_r + 6).max(12);
         if self.separate_entities_cache.len() > 2048 {
             self.separate_entities_cache.retain(|&(d, cp), _| {
                 d == dim
-                    && (cp.cx() - cam_cp.cx()).abs() <= 12
-                    && (cp.cz() - cam_cp.cz()).abs() <= 12
+                    && (cp.cx() - cam_cp.cx()).abs() <= retain_r
+                    && (cp.cz() - cam_cp.cz()).abs() <= retain_r
             });
         }
         const MAX_LOADS_PER_FRAME: usize = 8;
         let mut loaded_this_frame = 0usize;
-        for dz in -4..=4 {
-            for dx in -4..=4 {
+        for dz in -scan_r..=scan_r {
+            for dx in -scan_r..=scan_r {
                 if loaded_this_frame >= MAX_LOADS_PER_FRAME {
                     return;
                 }

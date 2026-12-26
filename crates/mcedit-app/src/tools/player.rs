@@ -1,5 +1,6 @@
 use crate::editor::EditorState;
 use crate::tools::ToolId;
+use crate::ui::player_properties::PlayerPropertiesDraft;
 use egui::Ui;
 use glam::{DVec3, IVec3, Vec3};
 use mcedit_core::{BlockStateId, DimensionId, PlayerData, UndoEntry, UndoKind};
@@ -102,15 +103,32 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
                 }
             });
 
-        let (p_pos, p_dim, is_sp) = {
+        let (p_pos, p_dim, is_sp, p_uuid, is_unresolved_uuid) = {
             let p = &w.players[editor.player.selected_idx];
-            (p.pos, p.dimension, p.is_singleplayer)
+            let uuid = p.uuid_string();
+            let unresolved = uuid.is_some()
+                && (PlayerData::is_uuid_like(&p.display_name)
+                    || p.display_name.starts_with("Player (")
+                    || uuid
+                        .as_deref()
+                        .is_some_and(|u| p.display_name.starts_with(u)));
+            (p.pos, p.dimension, p.is_singleplayer, uuid, unresolved)
         };
+        if let Some(u) = &p_uuid {
+            ui.small(format!("UUID: {u}"));
+        }
         ui.label(format!(
             "Pos: ({:.1}, {:.1}, {:.1})",
             p_pos.x, p_pos.y, p_pos.z
         ));
         ui.label(format!("Dim: {}", p_dim.display_name()));
+
+        ui.horizontal(|ui| {
+            if ui.button("View / Edit Properties...").clicked() {
+                let p = &w.players[editor.player.selected_idx];
+                editor.player_props = Some(PlayerPropertiesDraft::from_player(p));
+            }
+        });
 
         ui.horizontal(|ui| {
             if ui.button("Goto Player").clicked() {
@@ -155,6 +173,21 @@ pub fn draw_player_panel(ui: &mut Ui, editor: &mut EditorState) {
                 });
             }
         });
+
+        if editor.uuid_resolver.is_busy() {
+            ui.small("Resolving player names from Mojang...");
+            ui.ctx().request_repaint();
+        } else if is_unresolved_uuid
+            && !editor.config.resolve_player_names
+            && ui
+                .small_button("Resolve Names from UUID (Mojang API)")
+                .on_hover_text("Enables Settings > Behavior > Resolve player names from UUID")
+                .clicked()
+        {
+            editor.config.resolve_player_names = true;
+            editor.config.save();
+            editor.uuid_resolver.resolve_players(&mut w.players);
+        }
     }
 
     ui.separator();

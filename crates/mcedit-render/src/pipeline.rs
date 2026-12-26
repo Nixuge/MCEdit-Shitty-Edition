@@ -1557,7 +1557,7 @@ fn create_atlas_texture(
     queue: &wgpu::Queue,
     atlas: &TextureAtlas,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    // 5 mip levels: 512 -> 256 -> 128 -> 64 -> 32 (16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1 per tile).
+    // 5 mip levels: 1024 -> 512 -> 256 -> 128 -> 64 (16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1 per tile).
     // Stopping at mip 4 guarantees neighboring atlas tiles NEVER bleed into each other!
     const MIP_LEVELS: u32 = 5;
     let size = wgpu::Extent3d {
