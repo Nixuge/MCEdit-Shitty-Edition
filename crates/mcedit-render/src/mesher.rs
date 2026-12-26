@@ -871,6 +871,8 @@ pub(crate) fn emit_non_cube_shape(
     let by = world_pos.y as f32;
     let bz = world_pos.z as f32;
 
+    let origin = [bx, by, bz];
+
     match meta.shape {
         BlockShape::Cube
         | BlockShape::Leaves
@@ -879,16 +881,18 @@ pub(crate) fn emit_non_cube_shape(
         | BlockShape::Liquid
         | BlockShape::Air => {}
         BlockShape::Slab => {
+            let is_double = state.properties.get("type").is_some_and(|v| v == "double");
             let is_top = state.properties.get("half").is_some_and(|v| v == "top")
+                || state.properties.get("type").is_some_and(|v| v == "top")
                 || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
-            let (y0, y1) = if is_top { (0.5, 1.0) } else { (0.0, 0.5) };
-            emit_box_all_faces(
-                light,
-                [bx, by + y0, bz],
-                [bx + 1.0, by + y1, bz + 1.0],
-                meta,
-                bucket,
-            );
+            let (y0, y1) = if is_double {
+                (0.0, 1.0)
+            } else if is_top {
+                (0.5, 1.0)
+            } else {
+                (0.0, 0.5)
+            };
+            emit_box_all_faces(light, origin, [0.0, y0, 0.0], [1.0, y1, 1.0], meta, bucket);
         }
         BlockShape::Stairs => {
             let is_top = state.properties.get("half").is_some_and(|v| v == "top")
@@ -898,31 +902,131 @@ pub(crate) fn emit_non_cube_shape(
                 .get("facing")
                 .map(|s| s.as_str())
                 .unwrap_or("north");
-            let (base_y0, base_y1, step_y0, step_y1) = if is_top {
-                (0.5, 1.0, 0.0, 0.5)
+            let shape = state
+                .properties
+                .get("shape")
+                .map(|s| s.as_str())
+                .unwrap_or("straight");
+            let (base_y0, base_y1, step_y0, step_y1, hidden_step_face) = if is_top {
+                (0.5, 1.0, 0.0, 0.5, Some(Face::Up))
             } else {
-                (0.0, 0.5, 0.5, 1.0)
+                (0.0, 0.5, 0.5, 1.0, Some(Face::Down))
             };
             emit_box_all_faces(
                 light,
-                [bx, by + base_y0, bz],
-                [bx + 1.0, by + base_y1, bz + 1.0],
+                origin,
+                [0.0, base_y0, 0.0],
+                [1.0, base_y1, 1.0],
                 meta,
                 bucket,
             );
-            let (sx0, sz0, sx1, sz1) = match facing {
+            // Primary half-step on the `facing` side, plus optional corner adjustment for outer/inner shapes.
+            let (sx0, sz0, sx1, sz1): (f32, f32, f32, f32) = match facing {
                 "east" => (0.5, 0.0, 1.0, 1.0),
                 "west" => (0.0, 0.0, 0.5, 1.0),
                 "south" => (0.0, 0.5, 1.0, 1.0),
                 _ => (0.0, 0.0, 1.0, 0.5),
             };
-            emit_box_all_faces(
-                light,
-                [bx + sx0, by + step_y0, bz + sz0],
-                [bx + sx1, by + step_y1, bz + sz1],
-                meta,
-                bucket,
-            );
+            // Left/right half perpendicular to `facing` when looking toward `facing`.
+            let (lx0, lz0, lx1, lz1): (f32, f32, f32, f32) = match facing {
+                "east" => (0.0, 0.0, 1.0, 0.5),
+                "west" => (0.0, 0.5, 1.0, 1.0),
+                "south" => (0.5, 0.0, 1.0, 1.0),
+                _ => (0.0, 0.0, 0.5, 1.0),
+            };
+            let (rx0, rz0, rx1, rz1): (f32, f32, f32, f32) = match facing {
+                "east" => (0.0, 0.5, 1.0, 1.0),
+                "west" => (0.0, 0.0, 1.0, 0.5),
+                "south" => (0.0, 0.0, 0.5, 1.0),
+                _ => (0.5, 0.0, 1.0, 1.0),
+            };
+            match shape {
+                "outer_left" => {
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [sx0.max(lx0), step_y0, sz0.max(lz0)],
+                        [sx1.min(lx1), step_y1, sz1.min(lz1)],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                }
+                "outer_right" => {
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [sx0.max(rx0), step_y0, sz0.max(rz0)],
+                        [sx1.min(rx1), step_y1, sz1.min(rz1)],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                }
+                "inner_left" => {
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [sx0, step_y0, sz0],
+                        [sx1, step_y1, sz1],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                    let (ox0, oz0, ox1, oz1) = match facing {
+                        "east" => (0.0, 0.0, 0.5, 0.5),
+                        "west" => (0.5, 0.5, 1.0, 1.0),
+                        "south" => (0.5, 0.0, 1.0, 0.5),
+                        _ => (0.0, 0.5, 0.5, 1.0),
+                    };
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [ox0, step_y0, oz0],
+                        [ox1, step_y1, oz1],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                }
+                "inner_right" => {
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [sx0, step_y0, sz0],
+                        [sx1, step_y1, sz1],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                    let (ox0, oz0, ox1, oz1) = match facing {
+                        "east" => (0.0, 0.5, 0.5, 1.0),
+                        "west" => (0.5, 0.0, 1.0, 0.5),
+                        "south" => (0.0, 0.0, 0.5, 0.5),
+                        _ => (0.5, 0.5, 1.0, 1.0),
+                    };
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [ox0, step_y0, oz0],
+                        [ox1, step_y1, oz1],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                }
+                _ => {
+                    emit_box_faces(
+                        light,
+                        origin,
+                        [sx0, step_y0, sz0],
+                        [sx1, step_y1, sz1],
+                        hidden_step_face,
+                        meta,
+                        bucket,
+                    );
+                }
+            }
         }
         BlockShape::CrossPlant => {
             let col = shaded_color(meta, Face::Up, light, 255);
@@ -951,8 +1055,9 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::Torch => {
             emit_box_all_faces(
                 light,
-                [bx + 0.4375, by, bz + 0.4375],
-                [bx + 0.5625, by + 0.625, bz + 0.5625],
+                origin,
+                [0.4375, 0.0, 0.4375],
+                [0.5625, 0.625, 0.5625],
                 meta,
                 bucket,
             );
@@ -960,8 +1065,9 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::Fence | BlockShape::FenceGate => {
             emit_box_all_faces(
                 light,
-                [bx + 0.375, by, bz + 0.375],
-                [bx + 0.625, by + 1.0, bz + 0.625],
+                origin,
+                [0.375, 0.0, 0.375],
+                [0.625, 1.0, 0.625],
                 meta,
                 bucket,
             );
@@ -975,8 +1081,9 @@ pub(crate) fn emit_non_cube_shape(
                 if (fence_connect_mask & (1u8 << bit)) != 0 {
                     emit_box_all_faces(
                         light,
-                        [bx + min_x, by + 0.375, bz + min_z],
-                        [bx + max_x, by + 0.9375, bz + max_z],
+                        origin,
+                        [min_x, 0.375, min_z],
+                        [max_x, 0.9375, max_z],
                         meta,
                         bucket,
                     );
@@ -986,8 +1093,9 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::Pane => {
             emit_box_all_faces(
                 light,
-                [bx + 0.4375, by, bz],
-                [bx + 0.5625, by + 1.0, bz + 1.0],
+                origin,
+                [0.4375, 0.0, 0.0],
+                [0.5625, 1.0, 1.0],
                 meta,
                 bucket,
             );
@@ -1004,62 +1112,57 @@ pub(crate) fn emit_non_cube_shape(
                 "south" => (0.0, 0.0, 1.0, 0.1875),
                 _ => (0.0, 0.8125, 1.0, 1.0),
             };
-            emit_box_all_faces(
-                light,
-                [bx + x0, by, bz + z0],
-                [bx + x1, by + 1.0, bz + z1],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [x0, 0.0, z0], [x1, 1.0, z1], meta, bucket);
         }
         BlockShape::Trapdoor => {
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + 0.1875, bz + 1.0],
-                meta,
-                bucket,
-            );
+            let is_open = state.properties.get("open").is_some_and(|v| v == "true")
+                || meta.legacy_id.is_some_and(|(_, d)| (d & 4) != 0);
+            let is_top = state.properties.get("half").is_some_and(|v| v == "top")
+                || meta.legacy_id.is_some_and(|(_, d)| (d & 8) != 0);
+            let (lmin, lmax) = if is_open {
+                let facing = state
+                    .properties
+                    .get("facing")
+                    .map(|s| s.as_str())
+                    .unwrap_or("north");
+                match facing {
+                    "east" => ([0.0, 0.0, 0.0], [0.1875, 1.0, 1.0]),
+                    "west" => ([0.8125, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    "south" => ([0.0, 0.0, 0.0], [1.0, 1.0, 0.1875]),
+                    _ => ([0.0, 0.0, 0.8125], [1.0, 1.0, 1.0]),
+                }
+            } else if is_top {
+                ([0.0, 0.8125, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                ([0.0, 0.0, 0.0], [1.0, 0.1875, 1.0])
+            };
+            emit_box_all_faces(light, origin, lmin, lmax, meta, bucket);
         }
         BlockShape::SnowLayer => {
-            let layers = meta
-                .legacy_id
-                .map(|(_, d)| ((d & 7) + 1) as f32 / 8.0)
+            let layers = state
+                .properties
+                .get("layers")
+                .and_then(|v| v.parse::<u8>().ok())
+                .map(|n| (n.clamp(1, 8) as f32) / 8.0)
+                .or_else(|| meta.legacy_id.map(|(_, d)| ((d & 7) + 1) as f32 / 8.0))
                 .unwrap_or(0.125);
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + layers, bz + 1.0],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, layers, 1.0], meta, bucket);
         }
         BlockShape::Carpet
         | BlockShape::Rail
         | BlockShape::Redstone
         | BlockShape::PressurePlate => {
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + 0.0625, bz + 1.0],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 0.0625, 1.0], meta, bucket);
         }
         BlockShape::Bed => {
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + 0.5625, bz + 1.0],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 0.5625, 1.0], meta, bucket);
         }
         BlockShape::Cactus => {
             emit_box_all_faces(
                 light,
-                [bx + 0.0625, by, bz + 0.0625],
-                [bx + 0.9375, by + 1.0, bz + 0.9375],
+                origin,
+                [0.0625, 0.0, 0.0625],
+                [0.9375, 1.0, 0.9375],
                 meta,
                 bucket,
             );
@@ -1067,20 +1170,18 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::Cake => {
             emit_box_all_faces(
                 light,
-                [bx + 0.0625, by, bz + 0.0625],
-                [bx + 0.9375, by + 0.5, bz + 0.9375],
+                origin,
+                [0.0625, 0.0, 0.0625],
+                [0.9375, 0.5, 0.9375],
                 meta,
                 bucket,
             );
         }
-        BlockShape::EnchantTable | BlockShape::EndPortalFrame => {
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + 0.75, bz + 1.0],
-                meta,
-                bucket,
-            );
+        BlockShape::EnchantTable => {
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 0.75, 1.0], meta, bucket);
+        }
+        BlockShape::EndPortalFrame => {
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 0.8125, 1.0], meta, bucket);
         }
         BlockShape::Ladder | BlockShape::Vine => {
             let facing = state
@@ -1094,13 +1195,7 @@ pub(crate) fn emit_non_cube_shape(
                 "south" => (0.0, 0.0, 1.0, 0.0625),
                 _ => (0.0, 0.9375, 1.0, 1.0),
             };
-            emit_box_all_faces(
-                light,
-                [bx + x0, by, bz + z0],
-                [bx + x1, by + 1.0, bz + z1],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [x0, 0.0, z0], [x1, 1.0, z1], meta, bucket);
         }
         BlockShape::WallSign | BlockShape::SignPost => {
             let placement = crate::sign_text::SignPlacement::from_block(world_pos, state, meta);
@@ -1110,8 +1205,9 @@ pub(crate) fn emit_non_cube_shape(
             if !placement.is_wall && !placement.is_hanging {
                 emit_box_all_faces(
                     light,
-                    [bx + 0.46, by, bz + 0.46],
-                    [bx + 0.54, by + 0.58, bz + 0.54],
+                    origin,
+                    [0.46, 0.0, 0.46],
+                    [0.54, 0.58, 0.54],
                     meta,
                     bucket,
                 );
@@ -1120,20 +1216,15 @@ pub(crate) fn emit_non_cube_shape(
         BlockShape::Button | BlockShape::Lever => {
             emit_box_all_faces(
                 light,
-                [bx + 0.35, by, bz + 0.35],
-                [bx + 0.65, by + 0.6, bz + 0.65],
+                origin,
+                [0.35, 0.0, 0.35],
+                [0.65, 0.6, 0.65],
                 meta,
                 bucket,
             );
         }
         BlockShape::PistonBody | BlockShape::PistonHead => {
-            emit_box_all_faces(
-                light,
-                [bx, by, bz],
-                [bx + 1.0, by + 1.0, bz + 1.0],
-                meta,
-                bucket,
-            );
+            emit_box_all_faces(light, origin, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], meta, bucket);
         }
     }
 }
@@ -1141,15 +1232,49 @@ pub(crate) fn emit_non_cube_shape(
 #[inline]
 pub(crate) fn emit_box_all_faces(
     light: u8,
-    min: [f32; 3],
-    max: [f32; 3],
+    origin: [f32; 3],
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    meta: &BlockMeta,
+    bucket: &mut MeshBucket,
+) {
+    emit_box_faces(light, origin, local_min, local_max, None, meta, bucket);
+}
+
+/// Emits a sub-block axis-aligned box with Minecraft-style block-space auto-UV cropping
+/// so partial faces (slabs, stairs, trapdoors, fences, torches, etc.) sample exact 1:1
+/// sub-regions of their tile texture without stretching or shrinking.
+#[inline]
+pub(crate) fn emit_box_faces(
+    light: u8,
+    origin: [f32; 3],
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    skip_face: Option<Face>,
     meta: &BlockMeta,
     bucket: &mut MeshBucket,
 ) {
     let eff_light = light.max(10);
+    let [bx, by, bz] = origin;
+    let [lx0, ly0, lz0] = local_min;
+    let [lx1, ly1, lz1] = local_max;
+    let min = [bx + lx0, by + ly0, bz + lz0];
+    let max = [bx + lx1, by + ly1, bz + lz1];
+
     for face in Face::ALL {
+        if skip_face == Some(face) {
+            continue;
+        }
         let color = shaded_color(meta, face, eff_light, 255);
-        let uv = TextureAtlas::tile_uv(meta.face_tiles[face.index()]);
+        let sub_uv = match face {
+            Face::East => [1.0 - lz1, 1.0 - ly1, 1.0 - lz0, 1.0 - ly0],
+            Face::West => [lz0, 1.0 - ly1, lz1, 1.0 - ly0],
+            Face::Up => [lx0, lz0, lx1, lz1],
+            Face::Down => [lx0, 1.0 - lz1, lx1, 1.0 - lz0],
+            Face::South => [lx0, 1.0 - ly1, lx1, 1.0 - ly0],
+            Face::North => [1.0 - lx1, 1.0 - ly1, 1.0 - lx0, 1.0 - ly0],
+        };
+        let uv = TextureAtlas::tile_sub_uv(meta.face_tiles[face.index()], sub_uv);
         let corners = unit_face_corners(face, min, max);
         bucket.push_quad(corners, uv, color);
     }

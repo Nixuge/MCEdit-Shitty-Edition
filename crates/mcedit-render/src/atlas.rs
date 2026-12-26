@@ -287,6 +287,27 @@ impl TextureAtlas {
         [u0 + eps, v0 + eps, u0 + step - eps, v0 + step - eps]
     }
 
+    /// Returns atlas UVs cropped to a block-local sub-rectangle `[su0, sv0, su1, sv1]` in `[0.0..=1.0]`
+    /// within `tile`, clamped slightly inside the tile bounds to prevent atlas bleed.
+    #[inline]
+    pub fn tile_sub_uv(tile: [u8; 2], sub: [f32; 4]) -> [f32; 4] {
+        let base_u = (tile[0] as f32) / (GRID_DIM as f32);
+        let base_v = (tile[1] as f32) / (GRID_DIM as f32);
+        let step = 1.0 / (GRID_DIM as f32);
+        let eps = 0.0001;
+        let tile_u0 = base_u + eps;
+        let tile_v0 = base_v + eps;
+        let tile_u1 = base_u + step - eps;
+        let tile_v1 = base_v + step - eps;
+        let [su0, sv0, su1, sv1] = sub;
+        [
+            (base_u + su0.clamp(0.0, 1.0) * step).clamp(tile_u0, tile_u1),
+            (base_v + sv0.clamp(0.0, 1.0) * step).clamp(tile_v0, tile_v1),
+            (base_u + su1.clamp(0.0, 1.0) * step).clamp(tile_u0, tile_u1),
+            (base_v + sv1.clamp(0.0, 1.0) * step).clamp(tile_v0, tile_v1),
+        ]
+    }
+
     /// Encodes a tiled atlas UV rectangle for a greedy-meshed `u_span x v_span` quad (`1..=16`).
     /// For `1x1` quads, returns standard `[0.0, 1.0]` atlas UVs; for merged quads, encodes
     /// `tile * 32.0 + 2.0 + local_span` (`>= 2.0`) which `terrain.wgsl` repeats per block.

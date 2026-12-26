@@ -156,6 +156,10 @@ impl BlockShape {
                     BlockShape::Redstone
                 } else if name == "minecraft:lava" || name == "minecraft:flowing_lava" {
                     BlockShape::Liquid
+                } else if (name.ends_with("_slab") || name.ends_with("_slab2"))
+                    && !name.contains("double")
+                {
+                    BlockShape::Slab
                 } else {
                     BlockShape::Cube
                 }

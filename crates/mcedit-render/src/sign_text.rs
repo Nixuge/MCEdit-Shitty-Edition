@@ -209,19 +209,34 @@ impl SignPlacement {
         let b_br = (c - n + r - u).to_array();
         let b_bl = (c - n - r - u).to_array();
 
+        let [u0, v0, u1, v1] = uv;
+        let du = u1 - u0;
+        let dv = v1 - v0;
+        let crop = |su: f32, sv: f32| -> [f32; 4] {
+            [
+                u0,
+                v0,
+                u0 + du * su.clamp(0.01, 1.0),
+                v0 + dv * sv.clamp(0.01, 1.0),
+            ]
+        };
+        let uv_face = crop(self.width, self.height);
+        let uv_top = crop(self.width, self.thickness);
+        let uv_side = crop(self.thickness, self.height);
+
         // Outward CCW quads matching shared_quad_ibuf `[0, 2, 1, 0, 3, 2]` (TL, TR, BR, BL):
         // Front (+normal)
-        bucket.push_quad([f_tl, f_tr, f_br, f_bl], uv, scale_rgb(base_color, 0.92));
+        bucket.push_quad([f_tl, f_tr, f_br, f_bl], uv_face, scale_rgb(base_color, 0.92));
         // Back (-normal)
-        bucket.push_quad([b_tr, b_tl, b_bl, b_br], uv, scale_rgb(base_color, 0.85));
+        bucket.push_quad([b_tr, b_tl, b_bl, b_br], uv_face, scale_rgb(base_color, 0.85));
         // Top (+up)
-        bucket.push_quad([b_tl, b_tr, f_tr, f_tl], uv, base_color);
+        bucket.push_quad([b_tl, b_tr, f_tr, f_tl], uv_top, base_color);
         // Bottom (-up)
-        bucket.push_quad([f_bl, f_br, b_br, b_bl], uv, scale_rgb(base_color, 0.60));
+        bucket.push_quad([f_bl, f_br, b_br, b_bl], uv_top, scale_rgb(base_color, 0.60));
         // Right (+right)
-        bucket.push_quad([f_tr, b_tr, b_br, f_br], uv, scale_rgb(base_color, 0.74));
+        bucket.push_quad([f_tr, b_tr, b_br, f_br], uv_side, scale_rgb(base_color, 0.74));
         // Left (-right)
-        bucket.push_quad([b_tl, f_tl, f_bl, b_bl], uv, scale_rgb(base_color, 0.74));
+        bucket.push_quad([b_tl, f_tl, f_bl, b_bl], uv_side, scale_rgb(base_color, 0.74));
     }
 }
 

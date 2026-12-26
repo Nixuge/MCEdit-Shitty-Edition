@@ -851,4 +851,87 @@ mod tests {
         // Total = 40 outer border quads (vs 16*4=64 if internal seams had borders!)
         assert_eq!(mesh.translucent.quad_count(), 40);
     }
+
+    #[test]
+    fn non_cube_blocks_crop_sub_block_uvs_without_stretching() {
+        let mut reg = BlockRegistry::with_pre113_defaults();
+        let step = 1.0 / 32.0;
+
+        // 1. Bottom stone slab: side faces sample ONLY the bottom half of the tile (dv ~= 0.5 * step)
+        let slab = reg.find_by_legacy(44, 0).unwrap();
+        assert_eq!(reg.get_meta(slab).shape, mcedit_core::BlockShape::Slab);
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        chunk.set_block(2, 64, 2, slab);
+        let snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let mesh = mesh_chunk_full(&snap, &reg, MeshOptions::default());
+        // Side quad (e.g. Face::East = quad index 0) should have half-tile V span, full-tile U span
+        let east_verts = &mesh.alpha_cutout.vertices[0..4];
+        let du = (east_verts[1].uv[0] - east_verts[0].uv[0]).abs();
+        let dv = (east_verts[2].uv[1] - east_verts[0].uv[1]).abs();
+        assert!((du - step).abs() < 0.001, "expected full-width U span, got {du}");
+        assert!((dv - step * 0.5).abs() < 0.001, "expected half-height V span, got {dv}");
+
+        // 2. Closed bottom trapdoor: Up face is full 1x1 tile, East 3px side edge is 3/16 tile tall
+        let trapdoor = reg.intern(
+            mcedit_core::BlockState::new("minecraft:oak_trapdoor")
+                .with_prop("half", "bottom")
+                .with_prop("open", "false"),
+        );
+        let mut td_chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        td_chunk.set_block(2, 64, 2, trapdoor);
+        let td_snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(td_chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let td_mesh = mesh_chunk_full(&td_snap, &reg, MeshOptions::default());
+        // Quad 0 = Face::East (3/16 tall), Quad 2 = Face::Up (full 1x1)
+        let td_east = &td_mesh.alpha_cutout.vertices[0..4];
+        let td_up = &td_mesh.alpha_cutout.vertices[8..12];
+        let td_east_dv = (td_east[2].uv[1] - td_east[0].uv[1]).abs();
+        let td_up_dv = (td_up[2].uv[1] - td_up[0].uv[1]).abs();
+        assert!(
+            (td_east_dv - step * 0.1875).abs() < 0.001,
+            "trapdoor side should sample 3/16 V span, got {td_east_dv}"
+        );
+        assert!(
+            (td_up_dv - step).abs() < 0.001,
+            "trapdoor top should sample full V span, got {td_up_dv}"
+        );
+
+        // 3. Straight oak stairs: 6 base faces + 5 step faces (hidden Face::Down skipped) = 11 quads,
+        // and step side face (quad 6 = Face::East of step) samples half-width & half-height UV
+        let stairs = reg.intern(
+            mcedit_core::BlockState::new("minecraft:oak_stairs")
+                .with_prop("facing", "north")
+                .with_prop("half", "bottom")
+                .with_prop("shape", "straight"),
+        );
+        let mut st_chunk = Chunk::new(ChunkPos::new(0, 0), 0, 15);
+        st_chunk.set_block(2, 64, 2, stairs);
+        let st_snap = ChunkNeighborSnapshot {
+            center: std::sync::Arc::new(st_chunk),
+            east: None,
+            west: None,
+            south: None,
+            north: None,
+        };
+        let st_mesh = mesh_chunk_full(&st_snap, &reg, MeshOptions::default());
+        assert_eq!(st_mesh.alpha_cutout.quad_count(), 11);
+        let step_east = &st_mesh.alpha_cutout.vertices[6 * 4..6 * 4 + 4];
+        let step_du = (step_east[1].uv[0] - step_east[0].uv[0]).abs();
+        let step_dv = (step_east[2].uv[1] - step_east[0].uv[1]).abs();
+        assert!(
+            (step_du - step * 0.5).abs() < 0.001 && (step_dv - step * 0.5).abs() < 0.001,
+            "stair step side should sample 0.5x0.5 sub-tile UV, got ({step_du}, {step_dv})"
+        );
+    }
 }
